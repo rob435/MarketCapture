@@ -1,0 +1,43 @@
+[Unit]
+Description=Market recorder of the tape %i (deploy/capture/%i.toml)
+Wants=network-online.target
+After=network-online.target
+# Never gives up, as market-capture-bybit.service.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=market-capture
+Group=market-capture
+WorkingDirectory=/opt/market-capture
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/market-capture/.venv/bin/python -m market_tape record \
+    --config deploy/capture/%i.toml \
+    --root /var/lib/market-capture/%i
+SuccessExitStatus=143
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=600
+
+StateDirectory=market-capture/%i
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/market-capture/%i
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectProc=invisible
+ProcSubset=pid
+ProtectSystem=strict
+ProtectHome=true
+# Four times the `queue_max_mb = 256` of the configs it runs: beside the queue
+# stand the raw journal's 64 MiB buffer, two interpreters, a write buffer a
+# segment and the page cache.
+MemoryMax=1G
+LimitNOFILE=65536
+TasksMax=256
+Nice=0
+IOSchedulingClass=best-effort
+
+[Install]
+WantedBy=multi-user.target

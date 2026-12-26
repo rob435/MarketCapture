@@ -1,5 +1,5 @@
 # Binance USD-M's full 1000-level book for a few majors, recorded as tardis.dev
-# records it: the `<pair>@depth@100ms` diff stream plus REST snapshots
+# records it: the `<pair>@depth@0ms` diff stream plus REST snapshots
 # (`/fapi/v1/depth?limit=1000`), one per symbol whenever its diff chain breaks
 # and one per symbol per UTC hour, so each hour's tar replays alone
 # (market_tape/venues/binance.py). Beside it the top of book, the prints, the

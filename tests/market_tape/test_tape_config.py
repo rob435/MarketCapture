@@ -307,16 +307,16 @@ def test_every_table_refuses_a_key_it_does_not_have() -> None:
             parse(text)
 
 
-def test_the_binance_host_config_records_the_reference_quote_and_prints_and_shares_the_disk() -> None:
+def test_the_binance_host_config_records_what_the_research_drive_takes_and_shares_the_disk() -> None:
     """The capture host's second recorder: every listed USDT perpetual's top of
-    book and prints, nothing shed, and a disk cap that sums with the Bybit
+    book, prints, ticker, open interest and liquidations, nothing shed, and a disk cap that sums with the Bybit
     recorder's and the shared free-space floor under the host's one disk."""
 
     binance = load_config(ROOT / "deploy" / "capture" / "binance-usdm.toml")
     bybit = load_config(ROOT / "deploy" / "capture" / "bybit-linear.toml")
     assert (binance.venue.name, binance.venue.market) == ("binance", "usdm")
     (tier,) = binance.tiers
-    assert [feed.text for feed in tier.feeds] == ["book:1", "trades"]
+    assert [feed.text for feed in tier.feeds] == ["book:1", "trades", "ticker", "liquidations", "open_interest:60"]
     assert (tier.universe.kind, tier.universe.quote, tier.universe.exclude_tiers) == ("listed", "USDT", ())
     assert binance.budget.shed == () and binance.budget.monthly_gb is not None
     validate_config(adapter_for("binance", market="usdm"), binance)

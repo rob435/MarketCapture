@@ -20,6 +20,10 @@ Environment=RCLONE_CONFIG=/etc/market-capture/rclone.conf
 ExecStart=/opt/market-capture/.venv/bin/python -m market_tape pack \
     --tape bybit-linear=/var/lib/market-capture/bybit-linear \
     --tape binance-usdm=/var/lib/market-capture/binance-usdm \
+    --tape lighter-perp=/var/lib/market-capture/lighter-perp \
+    --tape okx-swap=/var/lib/market-capture/okx-swap \
+    --tape bitget-futures=/var/lib/market-capture/bitget-futures \
+    --tape hyperliquid-perp=/var/lib/market-capture/hyperliquid-perp \
     --remote-base storagebox:market-tape \
     --state-dir /var/lib/market-capture/pack \
     --stamp-file /var/lib/market-capture/receipts/pack.last-success \
@@ -40,7 +44,7 @@ StateDirectoryMode=0755
 # The tape roots are writable so the run can delete the hours it has shipped.
 # A root no recorder has written yet is absent: `-` lets the namespace come up
 # without it and the run skips it.
-ReadWritePaths=/var/lib/market-capture/pack /var/lib/market-capture/receipts -/var/lib/market-capture/bybit-linear -/var/lib/market-capture/binance-usdm
+ReadWritePaths=/var/lib/market-capture/pack /var/lib/market-capture/receipts -/var/lib/market-capture/bybit-linear -/var/lib/market-capture/binance-usdm -/var/lib/market-capture/lighter-perp -/var/lib/market-capture/okx-swap -/var/lib/market-capture/bitget-futures -/var/lib/market-capture/hyperliquid-perp
 UMask=0027
 NoNewPrivileges=true
 PrivateTmp=true

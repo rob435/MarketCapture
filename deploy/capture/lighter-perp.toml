@@ -1,0 +1,36 @@
+# The Lighter recorder: every crypto perpetual it lists (115 on 2026-12-26), whole book,
+# prints, liquidations, ticker and settled funding. Without `book:1`, which the whole book
+# holds, it is 345 of the 1,000 subscriptions Lighter allows an IP.
+# Read by market-capture@lighter-perp.service, which passes --root;
+# `python -m market_tape check --config deploy/capture/lighter-perp.toml` validates it.
+# Not run yet: every size here is an estimate until the first day is read.
+schema = 1
+
+[venue]
+name = "lighter"
+market = "perp"
+
+[storage]
+# One write buffer a symbol, each to hold a whole book.
+segment_buffer_kb = 1024
+queue_frames = 262144
+queue_max_mb = 256
+max_disk_gb = 20
+retention_days = 30
+min_free_disk_gb = 12
+
+[connection]
+topics_per_connection = 500
+
+[raw]
+enabled = true
+max_gb = 5
+ship = false
+
+[snapshots]
+cadence = "hour"
+
+[[tier]]
+name = "crypto_perps"
+feeds = ["book:full", "trades", "liquidations", "ticker", "funding"]
+universe = { kind = "listed", quote = "USDT" }

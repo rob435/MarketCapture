@@ -28,8 +28,9 @@ queue_frames = 1048576
 # reader process holds for the 14 shards, `reader.SOCKET_QUEUE_FRAMES` (4,096) frames each
 # at up to ~5 KB, with its 1 MiB events buffer and the 1 MiB pipe; ~250 for the two
 # processes' own working sets (two interpreters, a write buffer per open segment,
-# live state, one zstd child; an estimate, `lm_tape_rss_bytes` reads both); and the
-# remaining ~490 for the tape's page cache, which systemd charges to the unit.
+# live state, one zstd child; an estimate, `lm_tape_rss_bytes` reads both); up to 64 for
+# the raw journal's buffer and ~90 while an hour is rebuilt; and the
+# remaining ~340 for the tape's page cache, which systemd charges to the unit.
 queue_max_mb = 1024
 fsync_every_records = 20000
 retention_days = 30
@@ -39,6 +40,19 @@ status_interval_seconds = 30
 
 [connection]
 topics_per_connection = 150
+# 2 puts every topic on two connections, merged into one tape: a dropped link then loses
+# nothing. It doubles the inbound bytes (`monthly_gb` below) and the journal. That Bybit
+# sends both connections the same frames is not measured: turn it on, then read a day of
+# `status.json` `redundancy.legs[].only`, which stays near 0 between drops if it does.
+redundancy = 1
+
+[raw]
+# The venue's own frames, on disk before anything parses them (market_tape/raw.py):
+# what an hour of tape is rebuilt from. Counted in `max_disk_gb` and pruned first.
+# `ship = true` also uploads each hour of it, by estimate about a sixth of the inbound bytes.
+enabled = true
+max_gb = 12
+ship = false
 
 [snapshots]
 # Hourly: the listed universe follows the instruments table, so a name the venue

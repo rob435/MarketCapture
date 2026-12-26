@@ -3,8 +3,9 @@
 # `python -m market_tape check --config deploy/capture/binance-usdm.toml` validates it.
 #
 # The reference venue's tape beside the Bybit one: every listed USDT
-# perpetual's top of book and prints. `book:1` is `<pair>@bookTicker` on
-# `wss://fstream.binance.com/stream`, the URL a live top-of-book reader takes,
+# perpetual's top of book, prints, ticker and liquidations: what Tardis's day files
+# of the venue are cut from, but for the deep book. `book:1` is `<pair>@bookTicker` on
+# `wss://fstream.binance.com/public/stream`, the path Tardis records since 2026-03-18,
 # and `trades` is `<pair>@trade` on the same socket (market_tape/venues/binance.py).
 schema = 1
 
@@ -47,8 +48,18 @@ status_interval_seconds = 30
 
 [connection]
 # The venue caps a connection at 1024 streams; ~530 listed names x 2 streams
-# is three connections at 400.
+# with the ticker's two on the market path are six connections at 400.
 topics_per_connection = 400
+# As deploy/capture/bybit-linear.toml says of it.
+redundancy = 1
+
+[raw]
+# The venue's own frames, on disk before anything parses them (market_tape/raw.py):
+# what an hour of tape is rebuilt from. Counted in `max_disk_gb` and pruned first.
+# `ship = true` also uploads each hour of it, by estimate about a sixth of the inbound bytes.
+enabled = true
+max_gb = 4
+ship = false
 
 [snapshots]
 # Hourly: `listed` follows exchangeInfo, so a name listed mid-day joins within
@@ -63,8 +74,9 @@ cadence = "hour"
 #   1.03-1.17 MB/s x 2,592,000 s = 2,660-3,020 GB/month.
 # The allowance is twice that: over it is a sustained doubling of the whole
 # market's quote rate, not a volatile hour. With Bybit's 5,000 both recorders
-# sit well inside the host's 32 TB line. Nothing is shed: the top of book and
-# the prints are the whole reason this recorder runs.
+# sit well inside the host's 32 TB line. The ticker came later (2026-12-26) and is not
+# measured: by the docs two messages a second a name, ~0.3 MB/s or ~700 GB/month.
+# Nothing is shed.
 monthly_gb = 6000
 shed = []
 
@@ -72,10 +84,11 @@ shed = []
 # Binance files stocks and commodities as `TRADIFI_PERPETUAL`, outside it).
 [[tier]]
 name = "usdt_perps"
-feeds = ["book:1", "trades"]
+# `open_interest:60`: a REST poll of each name, one request a tenth of a second.
+feeds = ["book:1", "trades", "ticker", "liquidations", "open_interest:60"]
 universe = { kind = "listed", quote = "USDT" }
 
-# The full 1000-level book (`book:1000`: the `<pair>@depth@100ms` diff stream
+# The full 1000-level book (`book:1000`: the `<pair>@depth@0ms` diff stream
 # plus REST snapshots, market_tape/venues/binance.py) is not recorded here: the
 # owner sizes this host first. Not measured — the diff stream's volume and the
 # snapshot rows (~45-55 KB each, so `segment_buffer_kb` must go back to 64 or
@@ -102,4 +115,4 @@ universe = { kind = "listed", quote = "USDT" }
 # Retry-After (`status.json` `lanes_status.rest_budget`). On the existing tier
 # it would read:
 #
-# feeds = ["book:1", "trades", "funding", "account_ratio", "top_account_ratio", "top_position_ratio", "taker_volume"]
+# feeds = ["book:1", "trades", "ticker", "liquidations", "open_interest:60", "funding", "account_ratio", "top_account_ratio", "top_position_ratio", "taker_volume"]

@@ -1,16 +1,24 @@
 # MarketCapture
 
-Records crypto-perpetual venues' public market data to an hourly tape on disk, ships each finished hour off the host, and reads any of it back point-in-time. One process records one venue: Bybit linear or Binance USD-M. The package is `market_tape`; `python -m market_tape` and `market-tape` are its CLI.
+Records crypto-perpetual venues' public market data to an hourly tape on disk, ships each finished hour off the host, reads any of it back point-in-time, and hands it over in the form Tardis.dev sells. One process records one venue. The package is `market_tape`; `python -m market_tape` and `market-tape` are its CLI.
 
 | Venue | Feeds (`market_tape/config.py` docstring) |
 | :--- | :--- |
 | Bybit linear | `book:1/50/200/500/1000` (snapshot and deltas, sequence-checked), `trades`, `ticker` (funding, open interest, mark, index, turnover), `liquidations`, `kline:<interval>`, and two hourly REST lanes, `funding` (settled payments) and `account_ratio` (long/short, 5 min) |
-| Binance USD-M | `book:1` (`bookTicker`), `book:5/10/20` (partial books), `book:1000` (the incremental L2 book: `depth@100ms` diffs, sequence-checked, with REST snapshots on every gap and every hour), `trades` (`@trade`), `ticker` (mark price and 24h), `liquidations`, `kline:<interval>`, `open_interest:<seconds>` (REST poll), and five hourly REST lanes, `funding` (settled payments), `account_ratio`, `top_account_ratio`, `top_position_ratio` (long/short, 5 min) and `taker_volume` (taker buy and sell volume, 5 min) |
+| Binance USD-M | `book:1` (`bookTicker`), `book:5/10/20` (partial books), `book:1000` (the incremental L2 book: `depth@0ms` diffs, sequence-checked, with REST snapshots on every gap and every hour), `trades` (`@trade`), `ticker` (mark price and 24h), `liquidations`, `kline:<interval>`, `open_interest:<seconds>` (REST poll), and five hourly REST lanes, `funding` (settled payments), `account_ratio`, `top_account_ratio`, `top_position_ratio` (long/short, 5 min) and `taker_volume` (taker buy and sell volume, 5 min) |
+| Lighter | `book:full` and `book:1`, `trades`, `ticker` (funding, open interest, mark, index), `liquidations`, and an hourly REST lane, `funding` |
+| OKX swaps | `book:400/5/1`, `trades`, `ticker`, `liquidations` |
+| Bitget USDT futures | `book:1000/50/5/1`, `trades`, `ticker`, `liquidations` |
+| Hyperliquid | `book:20/1`, `trades` with both wallets, `ticker`; it publishes no liquidations |
+
+Bybit's and Binance's streams were measured live by 2026-09-25, all but Binance's `book:1000`, its `/public/stream` path and its REST lanes. The other four were written on 2026-12-26 where no venue websocket could be reached: they are held to Tardis's own client on sample frames, and their first live hour is still to be read. [Adding a venue](market_tape/venues/README.md) is one module and one line.
 
 What a tape holds:
 
+* The raw journal: the venue's own frames with their receive stamps, on disk before anything parses them. An hour of tape can be rebuilt from it, and the recorder rebuilds one that lost rows by itself (`market_tape/raw.py`, `market_tape/renormalize.py`).
 * One zstd JSON-lines segment per symbol per UTC hour, every row carrying the host's wall and monotonic receive stamps beside the venue's own (`market_tape/schema.py`).
 * A coverage record per hour, saying which (symbol, feed) cells were whole and why any were not: disconnects, overruns, book gaps, shed feeds, a full disk (`market_tape/coverage.py`).
+* With `connection.redundancy = 2`, one tape of two connections a topic: what either brought, once (`market_tape/merge.py`).
 * The venue's instrument and ticker tables, hourly or daily.
 * Each finished hour packed into one tar with a byte-range index, uploaded to any rclone remote, and proven by size and MD5 before the local copy may go (`market_tape/pack.py`).
 
@@ -71,22 +79,25 @@ ec convert tardis --venue binance --root /data/tape-tardis --archive <archive> -
 
 | Tardis type | From | Notes |
 | :--- | :--- | :--- |
-| `incremental_book_L2` | `book:50` (Bybit), `book:1000` (Binance); `--book-depth` names another | Book levels keep the venue's own decimal text |
+| `incremental_book_L2` | the depth Tardis records of the venue (its `SPEC.tardis_book_depth`): `book:50` for Bybit, `book:1000` for Binance; `--book-depth` names another | Every number keeps the venue's own decimal text; a day opens with the book carried over midnight |
 | `book_ticker` | `book:1` | |
 | `trades` | `trades` | Bybit's trade ids kept; Binance's are `@trade`'s |
 | `derivative_ticker` | `ticker` (and Binance's `open_interest` poll) | |
 | `liquidations` | `liquidations` | Bybit's `allLiquidation` states every liquidation, Binance's stream one a symbol a second |
 
+`quotes`, `book_snapshot_5`, `book_snapshot_25` and `trades_lean` are written when named in `--types`, Tardis's `PERPETUALS` files with `--grouped`. `tardis-meta` writes the instruments and exchange answers Tardis's API gives, going on from the last one it gave (`--seed`). `parity` compares our files with Tardis's of the same day.
+
 `local_timestamp` is this recorder's kernel receive stamp on the capture host, so the archive's receive times are the host's own and need no re-stamping. A day is exported only once the source holds its 24 hours (`--allow-partial` exports what is there); a symbol-day already in `<out>/<exchange>/exports.jsonl` is skipped, so the command is safe to run daily over a sliding window.
 
 ## A capture host
 
-[`deploy/`](deploy) runs both recorders on one Ubuntu host under systemd, packs and uploads every hour, and samples each recorder every minute. Its configs, [`deploy/capture/bybit-linear.toml`](deploy/capture/bybit-linear.toml) and [`binance-usdm.toml`](deploy/capture/binance-usdm.toml), record every listed USDT perpetual (Bybit: 50-level book, trades, ticker, liquidations, funding, account ratio; Binance: top of book and trades). Each is commented with its measured volume and sized for a 96 GB disk shared by both and a 1 Gbps unmetered line: change `max_disk_gb`, `min_free_disk_gb` and `monthly_gb` to fit yours, then `market_tape check` it.
+[`deploy/`](deploy) runs both recorders on one Ubuntu host under systemd, packs and uploads every hour, and samples each recorder every minute. Its configs, [`deploy/capture/bybit-linear.toml`](deploy/capture/bybit-linear.toml) and [`binance-usdm.toml`](deploy/capture/binance-usdm.toml), record every listed USDT perpetual (Bybit: 50-level book, trades, ticker, liquidations, funding, account ratio; Binance: top of book, trades, ticker, open interest and liquidations). Each is commented with its measured volume and sized for a 96 GB disk shared by both and a 1 Gbps unmetered line: change `max_disk_gb`, `min_free_disk_gb` and `monthly_gb` to fit yours, then `market_tape check` it.
 
 | Unit (`deploy/systemd/`) | Cadence | Does |
 | :--- | :--- | :--- |
 | `market-capture-bybit.service`, `market-capture-binance.service` | continuous | `record`, root `/var/lib/market-capture/<tape>`; `MemoryMax` is twice the config's `queue_max_mb` |
-| `market-tape-pack.timer` | hourly at :10 | `pack` of both tapes to `storagebox:market-tape`, keeping 6 shipped hours locally; a tape with no root is skipped |
+| `market-capture@<tape>.service` | continuous | `record` of `deploy/capture/<tape>.toml`, root `/var/lib/market-capture/<tape>`, `MemoryMax` 1 GB: `lighter-perp`, `okx-swap`, `bitget-futures`, `hyperliquid-perp`. None is enabled below: with all six, the configs' `max_disk_gb` add up to more than 96 GB |
+| `market-tape-pack.timer` | hourly at :10 | `pack` of every tape to `storagebox:market-tape`, keeping 6 shipped hours locally; a tape with no root is skipped |
 | `market-tape-metrics.timer` | every minute | `metrics`: each `status.json` appended to `/var/lib/market-capture/metrics/` and pushed as line protocol when `/etc/market-capture/metrics.env` names a sink |
 
 ```bash

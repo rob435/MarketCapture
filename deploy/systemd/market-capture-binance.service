@@ -1,5 +1,5 @@
 [Unit]
-Description=Binance USD-M market recorder: every listed USDT perpetual's top of book and prints
+Description=Binance USD-M market recorder: every listed USDT perpetual's top of book, prints, ticker and liquidations
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=0

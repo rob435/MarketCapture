@@ -1,0 +1,30 @@
+# The OKX recorder: every liquidation it publishes on its swaps. One channel carries them
+# all, stocks' and commodities' too, so one listed name asks for it.
+# Read by market-capture@okx-swap.service, which passes --root;
+# `python -m market_tape check --config deploy/capture/okx-swap.toml` validates it.
+# Not run yet: every size here is an estimate until the first day is read.
+schema = 1
+
+[venue]
+name = "okx"
+market = "swap"
+
+[storage]
+queue_frames = 262144
+queue_max_mb = 256
+max_disk_gb = 2
+retention_days = 30
+min_free_disk_gb = 12
+
+[raw]
+enabled = true
+max_gb = 1
+ship = false
+
+[snapshots]
+cadence = "hour"
+
+[[tier]]
+name = "every_swap"
+feeds = ["liquidations"]
+universe = { kind = "symbols", symbols = ["BTC-USDT-SWAP"] }

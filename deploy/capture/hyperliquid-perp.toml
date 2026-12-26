@@ -1,0 +1,30 @@
+# The Hyperliquid recorder: every coin's prints, each with its two wallets. The venue
+# publishes no liquidations.
+# Read by market-capture@hyperliquid-perp.service, which passes --root;
+# `python -m market_tape check --config deploy/capture/hyperliquid-perp.toml` validates it.
+# Not run yet: every size here is an estimate until the first day is read.
+schema = 1
+
+[venue]
+name = "hyperliquid"
+market = "perp"
+
+[storage]
+queue_frames = 262144
+queue_max_mb = 256
+max_disk_gb = 5
+retention_days = 30
+min_free_disk_gb = 12
+
+[raw]
+enabled = true
+max_gb = 2
+ship = false
+
+[snapshots]
+cadence = "hour"
+
+[[tier]]
+name = "perps"
+feeds = ["trades"]
+universe = { kind = "listed", quote = "USDC" }
