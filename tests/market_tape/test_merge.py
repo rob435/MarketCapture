@@ -530,6 +530,22 @@ def test_a_message_the_venue_drops_on_one_link_comes_from_the_other(chain: str) 
 
 
 @pytest.mark.parametrize("chain", CHAINS)
+def test_two_links_that_bring_everything_count_nothing_as_the_others_loss(chain: str) -> None:
+    """`only` is what tells the owner whether a second link earns its keep, and
+    whether the venue sends both the same: repeats left uncounted read as rows
+    a link saved."""
+
+    for seed in range(20):
+        rng = random.Random(f"{chain}-{seed}")
+        end = START + 100 * SECOND
+        connections = [
+            Connection(leg, leg + 1, START - (100 - 50 * leg) * MS, end, [(START, rng.randint(1, 60) * MS)]) for leg in (0, 1)
+        ]
+        _, merger = run(Venue(rng, chain, 20.0), connections)
+        assert [status["only"] for status in merger.status()] == [0, 0], f"seed {chain}-{seed}"
+
+
+@pytest.mark.parametrize("chain", CHAINS)
 def test_messages_both_links_lost_are_told_and_nothing_is_written_twice(chain: str) -> None:
     gaps = 0
     for seed in range(SEEDS):

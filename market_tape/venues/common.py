@@ -27,6 +27,7 @@ from typing import Any
 from market_tape.config import ConfigError, Feed
 from market_tape.schema import Number, kept_number
 from market_tape.venues import Emit
+from market_tape.venues.asked import Asked
 
 SIDES = {"buy": "Buy", "sell": "Sell"}
 #: The position a liquidating order closes: a sell closes a long.
@@ -127,6 +128,8 @@ class StreamAdapter:
             raise ConfigError(f"the {self.name} recorder records {', '.join(self.markets)}, not market {market!r}")
         self.ws_url = ws_url or self.default_ws_url
         self.rest_url = rest_url or self.default_rest_url
+        #: What this adapter's connection was asked for and the venue has not granted.
+        self.asked = Asked()
 
     def validate_feeds(self, feeds: Iterable[Feed]) -> None:
         for feed in feeds:
@@ -149,12 +152,20 @@ class StreamAdapter:
         return [topic for topic in topics if topic.partition(":")[0] in self.chained_channels]
 
     def subscribe_messages(self, topics: list[str]) -> list[str]:
+        self.asked.ask(topics)
         return self.requests("subscribe", topics)
 
     def add_messages(self, topics: list[str]) -> list[str]:
-        return self.requests("subscribe", topics)
+        return self.subscribe_messages(topics)
+
+    def overdue_topics(self, seconds: float) -> dict[str, tuple[int, bool]]:
+        return self.asked.overdue(seconds)
+
+    def lane_status(self) -> dict[str, Any]:
+        return {"subscriptions": self.asked.status()}
 
     def remove_messages(self, topics: list[str]) -> list[str]:
+        self.asked.forget(topics)
         return self.requests("unsubscribe", topics)
 
     def requests(self, operation: str, topics: list[str]) -> list[str]:

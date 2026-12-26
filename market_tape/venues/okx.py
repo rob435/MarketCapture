@@ -125,6 +125,7 @@ class OkxAdapter(StreamAdapter):
     default_rest_url = PUBLIC_REST
     book_channels = BOOK_CHANNELS
     chained_channels = ("books",)
+    topics_per_message = TOPICS_PER_REQUEST
 
     def __init__(self, *, market: str | None = None, ws_url: str | None = None, rest_url: str | None = None) -> None:
         super().__init__(market=market, ws_url=ws_url, rest_url=rest_url)
@@ -256,10 +257,17 @@ class OkxAdapter(StreamAdapter):
 
     def _event(self, message: Mapping[str, Any], received_ns: int) -> None:
         event = message["event"]
-        if event == "subscribe" and message["arg"]["channel"] == LIQUIDATION_CHANNEL:
-            self.replay_due = True
-            self.liquidations_from_ns = self.liquidations_from_ns or received_ns
+        if event == "subscribe":
+            argument = message["arg"]
+            channel = argument["channel"]
+            liquidations = channel == LIQUIDATION_CHANNEL
+            self.asked.answered(f"{channel}:{argument['instType' if liquidations else 'instId']}")
+            if liquidations:
+                self.replay_due = True
+                self.liquidations_from_ns = self.liquidations_from_ns or received_ns
         elif event in ("error", "notice"):
+            if event == "error":
+                self.asked.refused(None, f"{message.get('code')}: {message.get('msg')}")
             # A refused subscription's topics carry no rows; a notice says the connection is about to close.
             logging.warning("okx %s %s: %s", event, message.get("code"), message.get("msg"))
 

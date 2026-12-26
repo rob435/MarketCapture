@@ -30,10 +30,12 @@ a test's fake) without them records as before:
 - `messages_per_minute`: the venue's limit on the messages one address sends
   it; every shard then keeps one schedule (`market_tape/recorder/shard.py`).
 - `topics_per_message`: how many topics one message names, when that is not
-  ten: the hourly re-anchor drops and re-takes that many together.
-- `overdue_topics(seconds)`: topics asked for that long ago and not answered,
-  for a venue whose refusal does not say which topic it refused; they are
-  asked for again.
+  ten: a connection is asked for its topics that many at a time, and the
+  hourly re-anchor drops and re-takes at most that many together.
+- `overdue_topics(seconds)`: each topic the venue has refused, or left
+  unanswered that long, with when it was asked for (wall clock, ns) and whether
+  it is time to ask again (`market_tape/venues/asked.py`): the coverage record
+  states it dark, and it is asked for again.
 """
 
 from __future__ import annotations

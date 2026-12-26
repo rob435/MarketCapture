@@ -41,7 +41,7 @@ class Adapter:
     topics_per_message = 1
 
     def __init__(self) -> None:
-        self.unanswered: list[str] = []
+        self.dark: dict[str, tuple[int, bool]] = {}
 
     def anchored_topics(self, topics: Any) -> list[str]:
         return [topic for topic in topics if topic.startswith("book")]
@@ -54,9 +54,9 @@ class Adapter:
     def remove_messages(self, topics: list[str]) -> list[str]:
         return [f"-{topic}" for topic in topics]
 
-    def overdue_topics(self, seconds: float) -> list[str]:
+    def overdue_topics(self, seconds: float) -> dict[str, tuple[int, bool]]:
         assert seconds == shards.ANSWER_SECONDS
-        return list(self.unanswered)
+        return dict(self.dark)
 
 
 def shard(topics: list[str], adapter: Any, pacer: Pacer | None = None) -> tuple[Shard, Socket]:
@@ -123,21 +123,24 @@ def test_a_paced_venue_never_holds_the_heartbeat_past_half_its_tick(tmp_path: Pa
     assert bybit.pacer is None and bybit.topics_per_tick == REANCHOR_TOPICS_PER_TICK
 
 
-def test_what_the_venue_never_answered_is_asked_for_again(monkeypatch: pytest.MonkeyPatch) -> None:
-    adapter = Adapter()
-    one, socket = shard(["book1", "trade1", "trade2"], adapter)
-    adapter.unanswered = ["trade1", "trade2", "another-shard's"]
-    assert one.ask_again(10) == 0, "its subscribes are still on their way out"
-    one._send_all(["+book1"])
-    assert one.ask_again(10) == 0, "and then have their time to be answered"
-    one.sent_at -= shards.ANSWER_SECONDS
-    assert one.ask_again(1) == 1
-    one.sent_at -= shards.ANSWER_SECONDS
+def test_what_the_venue_did_not_grant_is_told_and_asked_for_again_one_by_one(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(shards, "LIVE_MESSAGE_SPACING_SECONDS", 0.0)
+    adapter = Adapter()
+    adapter.topics_per_message = 10
+    one, socket = shard(["book1", "trade1", "trade2", "trade3"], adapter)
+    told: list[Any] = []
+    one.on_dark = lambda _, topics, since: told.append((*topics, since))
+    one.on_subscribed = lambda _, topics: told.append(("sent", *topics))
+    adapter.dark = {"trade1": (7, True), "trade2": (8, True), "trade3": (9, False), "another-shard's": (1, True)}
+    one.subscribing = True
+    assert one.ask_again(10) == 0 and not told, "its first subscribes are still on their way out"
+    one.subscribing = False
+    assert one.ask_again(1) == 1
+    assert told == [("trade1", 7), ("trade2", 8), ("trade3", 9), ("sent", "trade1")], "all are dark; one is asked for"
     assert one.ask_again(10) == 2
-    assert [text for _, text in socket.sent] == ["+book1", "+trade1", "+trade1", "+trade2"]
+    assert [text for _, text in socket.sent] == ["+trade1", "+trade1", "+trade2"]
+    assert one.ask_again(0) == 0
     one.connected = False
-    one.sent_at -= shards.ANSWER_SECONDS
     assert one.ask_again(10) == 0
 
 

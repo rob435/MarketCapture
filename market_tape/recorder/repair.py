@@ -4,7 +4,8 @@ An hour that lost frames on the way to the tape (an overrun, a full disk) is
 marked as it happens (`Repairs.mark`), one a killed recorder left unfinished as
 the next one starts (`market_tape/recorder/journal.py::adopt_killed`,
 `storage.Compressor`). The mark is a file in the hour's own directory
-(`storage.mark_repair`), and an hour that holds one does not pack. Once a
+(`storage.mark_repair`), written by a thread that waits for nothing else, and an
+hour that holds one does not pack. Once a
 marked hour is over and nothing of it is still on its way to the disk, the
 `tape-repair` thread has it rebuilt in a process of its own at the lowest
 priority (`python -m market_tape.renormalize --build-only`), puts the rebuilt
@@ -12,7 +13,7 @@ hour in the old one's place, and takes the mark off. The writer, the reader and
 their interpreters see nothing of it.
 
 An hour whose journal has no more to give than the tape already holds stays as
-it is, as does one that will not build in `ATTEMPTS`, or for want of room in
+it is, as does one that has shipped by then, and one that will not build in `ATTEMPTS`, or for want of room in
 `PATIENCE_SECONDS`: its mark goes, its coverage record goes on saying what it
 lost, and it ships. `status.json` `raw.repairs` counts each.
 """
@@ -80,6 +81,7 @@ class Repairs:
         #: full disk asks once a frame.
         self.asked: set[int] = set()
         self.wake = threading.Event()
+        self.unwritten = threading.Event()
         self.stopping = False
         self.process: Any = None
         self.failures: dict[str, int] = {}
@@ -92,8 +94,11 @@ class Repairs:
         self.kept = 0
         self.last: dict[str, Any] | None = None
         self.thread = threading.Thread(target=self._run, name="tape-repair", daemon=True)
+        #: A build in hand holds `thread` for as long as it takes, and `pack` ships an hour with no mark.
+        self.marker = threading.Thread(target=self._mark_down, name="tape-repair-marks", daemon=True)
 
     def start(self) -> None:
+        self.marker.start()
         self.thread.start()
 
     def mark(self, received_ns: int, why: str, *, span_ns: int = 0) -> None:
@@ -108,7 +113,14 @@ class Repairs:
             self.asked |= news
             for hour in news:
                 self.wanted[utc_day_hour(hour * raw.HOUR_NS)] = why
+        self.unwritten.set()
         self.wake.set()
+
+    def _mark_down(self) -> None:
+        while not self.stopping:
+            self.unwritten.wait(POLL_SECONDS)
+            self.unwritten.clear()
+            self.write_marks()
 
     def write_marks(self) -> None:
         """Put the hours asked for on disk; one the disk refuses is asked for again."""
@@ -128,11 +140,13 @@ class Repairs:
 
         self.stopping = True
         self.wake.set()
+        self.unwritten.set()
         process = self.process
         if process is not None and process.poll() is None:
             process.terminate()
         if self.thread.ident is not None:
             self.thread.join(30.0)
+            self.marker.join(30.0)
         self.write_marks()
 
     def status(self) -> dict[str, Any]:

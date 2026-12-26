@@ -206,8 +206,14 @@ class HyperliquidAdapter(StreamAdapter):
             return [self._ticker(message["data"], received_ns, received_mono_ns)]
         if channel == "error":
             # A refused subscription's topics carry no rows.
+            self.asked.refused(None, str(message.get("data")))
             logging.warning("hyperliquid error: %s", message.get("data"))
-        elif channel not in ("pong", "subscriptionResponse"):
+        elif channel == "subscriptionResponse":
+            if message["data"]["method"] == "subscribe":
+                granted = message["data"]["subscription"]
+                coin = granted.get("coin") or granted.get("c")
+                self.asked.answered(f"{granted['type']}:{str(coin).upper()}")
+        elif channel != "pong":
             raise ValueError(f"no such channel here: {channel!r}")
         return []
 

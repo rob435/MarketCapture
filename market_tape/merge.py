@@ -672,7 +672,8 @@ class Rows:
             if self.answer is not None or self.awaited is side:
                 self.settle(out)
         if not side.held:
-            del self.sides[side.link.ident]
+            # Settling the hour's ticker may have let a dead link's place go already.
+            self.sides.pop(side.link.ident, None)
         self._let_go(out)
 
     def _let_go(self, out: list[Row]) -> None:
@@ -967,8 +968,9 @@ class Book:
         self._stand(side, held)
         if held is self.answer:
             self.awaited = self.answer = None
-        if not held.snapshot:
+        if not held.own:
             side.leg.repeats += 1
+        if not held.snapshot:
             if not held.usable and not side.asked and side.live and self.based:
                 side.asked = True
                 self.merger.asks.append((self.names[0], side.leg.index))
@@ -996,7 +998,8 @@ class Book:
         self._stand(side, held)
         if held.snapshot and not held.own:
             self.sent = side.sent
-        side.leg.first += 1
+        if not held.own:
+            side.leg.first += 1  # a subscribe's answer is this link's alone, and no row the other lacks
         if held is self.answer or (held.snapshot and self.awaited is side):
             self.awaited = self.answer = None
         out.append(row)
@@ -1221,7 +1224,8 @@ class Merger:
 
     def status(self) -> list[dict[str, int]]:
         """Each leg's rows: the ones it brought first, the ones it brought again,
-        and the ones the other leg never brought, those still on their way included."""
+        and the ones the other leg never brought, those still on their way
+        included. The whole book or ticker that answers a subscribe is none of them."""
 
         return [
             {"leg": leg.index, "first": leg.first, "repeats": leg.repeats, "only": max(0, leg.first - self.legs[1 - leg.index].repeats)}

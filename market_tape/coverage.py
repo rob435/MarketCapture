@@ -200,7 +200,8 @@ class CoverageFold:
         self._shed: dict[tuple[str, str], _SpanSet] = {}
         self._disk = _SpanSet()
         self._disconnects: list[dict[str, Any]] = []
-        self._disconnect_open: dict[int, dict[str, Any]] = {}
+        #: Each shard's topics that are dark, in spans of those that went dark together.
+        self._disconnect_open: dict[int, list[dict[str, Any]]] = {}
         self._gaps: list[dict[str, Any]] = []
         self._gap_open: dict[str, dict[str, Any]] = {}
         self._overruns: list[dict[str, Any]] = []
@@ -231,21 +232,46 @@ class CoverageFold:
     def connected(self, shard: int, tier: str, topics: Sequence[str], now_ns: int, *, leg: int = 0) -> None:
         with self._lock:
             self._shard_entry(shard, tier, topics, leg)
-            open_span = self._disconnect_open.pop(shard, None)
-            if open_span is not None:
-                self._disconnects.append({**open_span, "to_ns": now_ns})
+            for span in self._disconnect_open.pop(shard, ()):
+                self._disconnects.append({**span, "to_ns": now_ns})
 
     def disconnected(self, shard: int, tier: str, topics: Sequence[str], now_ns: int, *, leg: int = 0) -> None:
         with self._lock:
             self._shard_entry(shard, tier, topics, leg)
-            if shard not in self._disconnect_open:
-                self._disconnect_open[shard] = {
-                    "shard": shard,
-                    "tier": tier,
-                    **({"leg": leg} if leg else {}),
-                    "topics": list(topics),
-                    "from_ns": now_ns,
-                }
+            self._dark(shard, tier, topics, now_ns, leg)
+
+    def dark(self, shard: int, tier: str, topics: Iterable[str], since_ns: int, *, leg: int = 0) -> None:
+        """The connection is up and does not carry these of its topics: not yet
+        asked for, or the venue has not granted them."""
+
+        with self._lock:
+            self._dark(shard, tier, topics, since_ns, leg)
+
+    def _dark(self, shard: int, tier: str, topics: Iterable[str], since_ns: int, leg: int) -> None:
+        spans = self._disconnect_open.setdefault(shard, [])
+        known = {topic for span in spans for topic in span["topics"]}
+        news = [topic for topic in topics if topic not in known]
+        if news:
+            spans.append({"shard": shard, "tier": tier, **({"leg": leg} if leg else {}), "topics": news, "from_ns": since_ns})
+        if not spans:
+            del self._disconnect_open[shard]
+
+    def subscribed(self, shard: int, topics: Iterable[str], now_ns: int) -> None:
+        """These topics' subscribe has gone out on the open connection. A connection
+        carries nothing it was not asked for, and a paced venue is asked for
+        minutes, so a span ends topic by topic and not as the socket opens."""
+
+        back = set(topics)
+        with self._lock:
+            left = []
+            for span in self._disconnect_open.pop(shard, ()):
+                mended = [topic for topic in span["topics"] if topic in back]
+                if mended:
+                    self._disconnects.append({**span, "topics": mended, "to_ns": now_ns})
+                if len(mended) < len(span["topics"]):
+                    left.append({**span, "topics": [topic for topic in span["topics"] if topic not in back]})
+            if left:
+                self._disconnect_open[shard] = left
 
     def overrun(self, shard: int, now_ns: int) -> None:
         with self._lock:
@@ -298,10 +324,13 @@ class CoverageFold:
             self._shards = kept
 
     def note_counts(
-        self, *, received_frames: int, written_rows: int, dropped_frames: int, disk_dropped_frames: int
+        self, *, received_frames: int, written_rows: int, dropped_frames: int, disk_dropped_frames: int, merge_faults: int = 0
     ) -> None:
         with self._lock:
+            if merge_faults:
+                self._counts_at_window.setdefault("merge_faults", 0)
             self._counts = {
+                **({"merge_faults": int(merge_faults)} if merge_faults else {}),
                 "received_frames": int(received_frames),
                 "written_rows": int(written_rows),
                 "dropped_frames": int(dropped_frames),
@@ -349,7 +378,7 @@ class CoverageFold:
             tiers.append({"name": tier, "feeds": list(feeds), "members": members})
         disconnects = []
         for span in self._disconnects + [
-            {**open_span, "to_ns": window_to} for open_span in self._disconnect_open.values()
+            {**span, "to_ns": window_to} for spans_of in self._disconnect_open.values() for span in spans_of
         ]:
             clipped = _intersect([(span["from_ns"], span["to_ns"])], [(window_from, window_to)])
             for start, end in clipped:

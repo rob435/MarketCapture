@@ -90,7 +90,6 @@ fetches and local fake servers in the tests.
 
 from __future__ import annotations
 
-import itertools
 import json
 import logging
 import threading
@@ -114,6 +113,7 @@ from market_tape.schema import (
     typed_book_row,
 )
 from market_tape.venues import Emit
+from market_tape.venues.asked import Asked
 from market_tape.venues.binance_rest import (
     DEPTH_SNAPSHOT_WEIGHT,
     DIFF_BOOK_LEVELS,
@@ -232,6 +232,7 @@ def _hundredth(percent: Number) -> str:
 class BinanceAdapter:
     name = "binance"
     max_topics_per_connection: int | None = MAX_STREAMS
+    topics_per_message = STREAMS_PER_FRAME
 
     def __init__(self, *, market: str = "usdm", ws_url: str | None = None, rest_url: str | None = None) -> None:
         if market != "usdm":
@@ -242,7 +243,8 @@ class BinanceAdapter:
         # Written by the writer thread in `normalize`, read by the lane; a
         # float store is one bytecode, so the lane reads a whole value.
         self.marks: dict[str, float] = {}
-        self.request_ids = itertools.count(1)
+        #: What this adapter's connections were asked for and the venue has not granted.
+        self.asked = Asked()
         #: `@trade` types dropped since start, each logged once.
         self.dropped_trade_types: set[str] = set()
         #: The writer thread's alone: each diff symbol's last `u`, absent until
@@ -345,6 +347,7 @@ class BinanceAdapter:
             "depth_snapshots": self.depth_snapshots.status(),
             "rest": self.lane_state.status(),
             "rest_budget": self.rest_budget.status(time.time_ns()),
+            "subscriptions": self.asked.status(),
         }
 
     def connection_url(self, topics: list[str]) -> str:
@@ -360,13 +363,19 @@ class BinanceAdapter:
         return self._requests("SUBSCRIBE", topics)
 
     def remove_messages(self, topics: list[str]) -> list[str]:
+        self.asked.forget(topics)
         return self._requests("UNSUBSCRIBE", topics)
 
+    def overdue_topics(self, seconds: float) -> dict[str, tuple[int, bool]]:
+        return self.asked.overdue(seconds)
+
     def _requests(self, method: str, topics: list[str]) -> list[str]:
-        return [
-            json.dumps({"method": method, "params": topics[start : start + STREAMS_PER_FRAME], "id": next(self.request_ids)})
-            for start in range(0, len(topics), STREAMS_PER_FRAME)
-        ]
+        messages = []
+        for start in range(0, len(topics), STREAMS_PER_FRAME):
+            chunk = topics[start : start + STREAMS_PER_FRAME]
+            ident = self.asked.ask(chunk if method == "SUBSCRIBE" else ())
+            messages.append(json.dumps({"method": method, "params": chunk, "id": ident}))
+        return messages
 
     # ----------------------------------------------------------------- lanes
 
@@ -633,9 +642,13 @@ class BinanceAdapter:
         # `error` (or `code` and `msg`), and its streams carry no rows until a
         # later request of them is accepted.
         error = message.get("error")
+        ident = message["id"] if isinstance(message["id"], int) else None
         if error is None and "code" not in message:
+            if ident is not None:
+                self.asked.accepted(ident)
             return
         detail = error if error is not None else {"code": message.get("code"), "msg": message.get("msg")}
+        self.asked.refused(ident, str(detail))
         logging.warning("binance refused subscription request %s: %s", message.get("id"), detail)
 
     def _top_of_book(self, data: Mapping[str, Any], received_ns: int, received_mono_ns: int) -> list[dict[str, Any]]:

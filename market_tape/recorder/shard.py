@@ -10,8 +10,9 @@ re-anchor of its books and tickers, in small chunks, and one gapped book
 topic at a time. Every subscription message leaves
 `LIVE_MESSAGE_SPACING_SECONDS` after the one before it, the venues' rate; a
 venue that counts an IP's messages a minute (`messages_per_minute`) has every
-shard on one schedule instead (`Pacer`), and one that names a refused
-subscribe by its silence alone (`overdue_topics`) is asked again.
+shard on one schedule instead (`Pacer`). `on_subscribed` hears of the topics each
+sent message named, which is when the coverage record takes them for carried, and
+a topic the venue refused is asked for again (`market_tape/venues/asked.py`).
 
 With `connection.redundancy = 2` each topic is on a shard of either leg. The
 second leg's shards open `LEG_APART_SECONDS` behind the first's, ask for an
@@ -49,8 +50,8 @@ LEG_APART_SECONDS = 5.0
 #: Topics dropped and re-taken together. One venue message carries ten, so a
 #: chunk is one message each way and a symbol's gap is one round trip.
 REANCHOR_CHUNK = 10
-#: How long a sent subscribe goes unanswered before its topic is asked for again,
-#: on a venue that says which are (`overdue_topics`).
+#: How long a sent subscribe goes unanswered before its topic is taken for
+#: refused, on a venue that answers topic by topic.
 ANSWER_SECONDS = 30.0
 #: The share of a venue's messages a minute the recorder lets itself send.
 PACE_SHARE = 0.9
@@ -121,8 +122,12 @@ class Shard:
     avoid: Callable[[], list[str]] | None = None
     #: The venue's own rate, shared by every shard; None spaces this shard's messages alone.
     pacer: Pacer | None = None
-    #: When its last subscription message left; inf while messages are on their way out.
-    sent_at: float = float("inf")
+    #: Called with this shard and topics: about to be asked for on a live
+    #: connection, and once the message that names them has gone out.
+    on_dark: Any = None
+    on_subscribed: Any = None
+    #: A connection's first subscribes are on their way out.
+    subscribing: bool = False
     #: The reader process that holds every shard's socket.
     reader: ReaderProcess | None = None
     stop: threading.Event = field(default_factory=threading.Event)
@@ -226,8 +231,10 @@ class Shard:
             if removed and self.on_take is not None:
                 self.on_take(self, self.socket, removed, False)
             self._send_all(self.adapter.remove_messages(removed))
+            if added and self.on_dark is not None:
+                self.on_dark(self, added, time.time_ns())
             self._reset_chains(added)
-            self._send_all(self.adapter.add_messages(added))
+            self._subscribe(added, self.adapter.add_messages)
         return added, removed
 
     def _reset_chains(self, topics: list[str]) -> None:
@@ -289,7 +296,7 @@ class Shard:
             self.reanchor_hour = hour
             self.reanchor_cursor = 0
         books = self.adapter.anchored_topics(self.topics)
-        size = getattr(self.adapter, "topics_per_message", REANCHOR_CHUNK)
+        size = min(REANCHOR_CHUNK, self.per_message)
         if not self.connected or self.socket is None:
             return 0
         sent = 0
@@ -323,19 +330,47 @@ class Shard:
         self.resyncs += 1
         return True
 
+    @property
+    def per_message(self) -> int:
+        return int(getattr(self.adapter, "topics_per_message", REANCHOR_CHUNK))
+
     def ask_again(self, limit: int) -> int:
-        """Subscribe up to `limit` topics the venue never answered, and return how many."""
+        """Tell of this shard's topics the venue has not granted, and subscribe
+        up to `limit` of those due again; how many that was. Each goes in a
+        message of its own: one bad name refuses the whole request."""
 
         overdue = getattr(self.adapter, "overdue_topics", None)
-        if not callable(overdue) or not self.connected or time.monotonic() - self.sent_at < ANSWER_SECONDS:
+        if not callable(overdue) or not self.connected or self.subscribing:
             return 0
         mine = set(self.topics)
-        topics = [topic for topic in overdue(ANSWER_SECONDS) if topic in mine][:limit]
+        found = {topic: told for topic, told in overdue(ANSWER_SECONDS).items() if topic in mine}
+        if self.on_dark is not None:
+            for topic, (since_ns, _) in found.items():
+                self.on_dark(self, [topic], since_ns)
+        topics = [topic for topic, (_, due) in found.items() if due][: max(0, limit)]
         if topics:
-            logging.warning("shard %d: %d topics unanswered, asking again: %s", self.index, len(topics), topics[0])
+            logging.warning("shard %d: %d topics not granted, asking again: %s", self.index, len(found), topics[0])
             self._reset_chains(topics)
-            self._send_all(self.adapter.add_messages(topics))
+            self._subscribe(topics, self.adapter.add_messages, size=1)
         return len(topics)
+
+    def _subscribe(
+        self, topics: list[str], messages: Callable[[list[str]], list[str]], *, size: int | None = None, paced: bool = True
+    ) -> None:
+        """Ask for `topics`, a message's worth at a time, saying of each when it has gone."""
+
+        size = size or self.per_message
+        for start in range(0, len(topics), size):
+            chunk = topics[start : start + size]
+            if start and self.pacer is None:
+                time.sleep(LIVE_MESSAGE_SPACING_SECONDS)
+            texts = messages(chunk)
+            if not texts:
+                continue  # nothing the venue could be asked for: it stays dark
+            if not self._send_all(texts, paced=paced):
+                return
+            if self.on_subscribed is not None:
+                self.on_subscribed(self, chunk)
 
     def _retake(self, chunk: list[str]) -> None:
         if self.pacer is not None:
@@ -344,18 +379,11 @@ class Shard:
         if self.on_take is not None and self.socket is not None:
             self.on_take(self, self.socket, chunk, True)
         self._send_all(self.adapter.remove_messages(chunk), paced=False)
-        self._send_all(self.adapter.add_messages(chunk), paced=False)
+        self._subscribe(chunk, self.adapter.add_messages, paced=False)
 
-    def _send_all(self, messages: list[str], *, paced: bool = True) -> None:
-        if not messages:
-            return
-        self.sent_at = float("inf")
-        try:
-            self._send_each(messages, paced)
-        finally:
-            self.sent_at = time.monotonic()
+    def _send_all(self, messages: list[str], *, paced: bool = True) -> bool:
+        """Whether every message went out."""
 
-    def _send_each(self, messages: list[str], paced: bool) -> None:
         for position, text in enumerate(messages):
             if self.pacer is None:
                 if position:
@@ -364,12 +392,13 @@ class Shard:
                 self.pacer.wait(1, self.stop)
             link = self.socket
             if link is None:
-                return
+                return False
             try:
                 link.send_text(text)
             except Exception as exc:  # the reconnect resubscribes from self.topics
                 logging.warning("shard %d could not send a subscription change: %s", self.index, exc)
-                return
+                return False
+        return True
 
     def _note(self, hook: Any) -> None:
         if hook is not None:
@@ -445,14 +474,17 @@ class Shard:
         try:
             if self.stop.is_set():
                 return
+            self.subscribing = True
             self.connected = True
             self._note(self.on_connect)
             self._reset_chains(topics)
-            self._send_all(self.adapter.subscribe_messages(topics))
+            self._subscribe(topics, self.adapter.subscribe_messages)
+            self.subscribing = False
             logging.info("shard %d connected with %d topics", self.index, len(topics))
             while not self.stop.is_set() and not link.ended.wait(1.0):
                 pass
         finally:
+            self.subscribing = False
             link.request_close()
             # The reader ends a closed link once its frames are queued or have
             # waited out `reader.QUEUE_PUT_TIMEOUT_SECONDS`, and every link when it stops.

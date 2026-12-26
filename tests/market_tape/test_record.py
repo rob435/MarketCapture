@@ -488,6 +488,14 @@ def test_a_shed_pair_leaves_its_topics_out_of_the_plan(tmp_path: Path) -> None:
 # ------------------------------------------------------------------- shards
 
 
+def plain(text: str) -> dict[str, Any]:
+    """A message to the venue without the id its answer is known by."""
+
+    message = json.loads(text)
+    message.pop("req_id", None)
+    return message
+
+
 class FakeSocket:
     """A shard's link as the shard uses it: text out, a close asked for."""
 
@@ -548,7 +556,7 @@ def test_a_shard_connects_to_its_url_offering_no_compression_and_takes_a_frame_o
 
     assert seen["path"] == "/v5/public/linear"
     assert seen["extensions"] is None, "the recorder offered permessage-deflate"
-    assert seen["subscribe"] == {"op": "subscribe", "args": ["publicTrade.BTCUSDT"]}
+    assert plain(json.dumps(seen["subscribe"])) == {"op": "subscribe", "args": ["publicTrade.BTCUSDT"]}
     assert [item[reader.EVENT.size :] for item in recorder.frames.get_batch(max_items=10, timeout=0.1)] == [big]
     assert recorder.received_frames == 1
     assert shard.socket is None, "the link is dropped once the venue ends it"
@@ -565,7 +573,7 @@ def test_a_live_shard_changes_its_subscription_in_place(tmp_path: Path) -> None:
 
     assert (added, removed) == (["publicTrade.AGIUSDT"], ["publicTrade.ETHUSDT"])
     assert shard.topics == ["publicTrade.BTCUSDT", "publicTrade.AGIUSDT"]
-    assert [json.loads(text) for text in socket.sent] == [
+    assert [plain(text) for text in socket.sent] == [
         {"op": "unsubscribe", "args": ["publicTrade.ETHUSDT"]},
         {"op": "subscribe", "args": ["publicTrade.AGIUSDT"]},
     ]
@@ -591,7 +599,7 @@ def test_re_anchoring_drops_and_retakes_the_book_and_ticker_topics_in_chunks(tmp
 
     # Each chunk is unsubscribed and resubscribed together, so a symbol is
     # gone for one round trip rather than for the whole shard's pass.
-    assert [json.loads(text) for text in socket.sent] == [
+    assert [plain(text) for text in socket.sent] == [
         {"op": "unsubscribe", "args": anchored[: record.REANCHOR_CHUNK]},
         {"op": "subscribe", "args": anchored[: record.REANCHOR_CHUNK]},
         {"op": "unsubscribe", "args": anchored[record.REANCHOR_CHUNK :]},
@@ -690,7 +698,7 @@ def test_a_gapped_book_topic_is_re_subscribed_once_until_its_snapshot_lands(tmp_
     assert recorder.resync_now.is_set(), "and the resyncer is woken for it"
     recorder._resync_books()
 
-    assert [json.loads(text) for text in socket.sent] == [
+    assert [plain(text) for text in socket.sent] == [
         {"op": "unsubscribe", "args": ["orderbook.50.BTCUSDT"]},
         {"op": "subscribe", "args": ["orderbook.50.BTCUSDT"]},
     ]
@@ -1961,10 +1969,12 @@ def test_the_hour_roll_writes_the_recorders_own_account_of_the_hour(
     recorder._on_shard_disconnect(shard)
     clock["now"] = BASE_NS + 60 * 10**9
     recorder._on_shard_connect(shard)
+    recorder._on_subscribed(shard, topics)
     clock["now"] = BASE_NS + 20 * 60 * 10**9
     recorder._on_shard_disconnect(shard)
     clock["now"] = BASE_NS + 25 * 60 * 10**9
     recorder._on_shard_connect(shard)
+    recorder._on_subscribed(shard, topics)
     clock["now"] = BASE_NS + 30 * 60 * 10**9
     recorder._on_overrun(shard)
     recorder._note_books(

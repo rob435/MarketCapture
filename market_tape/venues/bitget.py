@@ -107,6 +107,7 @@ class BitgetAdapter(StreamAdapter):
     max_topics_per_connection = 1000
     book_channels = BOOK_CHANNELS
     chained_channels = ("books50", "books")
+    topics_per_message = TOPICS_PER_REQUEST
 
     def __init__(self, *, market: str | None = None, ws_url: str | None = None, rest_url: str | None = None) -> None:
         super().__init__(market=market, ws_url=ws_url, rest_url=rest_url)
@@ -195,7 +196,11 @@ class BitgetAdapter(StreamAdapter):
             return []
         message = fast_loads(raw)
         if "event" in message:
-            if message["event"] == "error":
+            if message["event"] == "subscribe":
+                argument = message["arg"]
+                self.asked.answered(f"{argument['topic']}:{argument.get('symbol') or argument['instType']}")
+            elif message["event"] == "error":
+                self.asked.refused(None, f"{message.get('code')}: {message.get('msg')}")
                 # A refused subscription's topics carry no rows.
                 logging.warning("bitget error %s: %s", message.get("code"), message.get("msg"))
             return []

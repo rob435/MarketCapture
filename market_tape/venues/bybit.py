@@ -48,6 +48,7 @@ from market_tape.schema import (
     typed_book_row,
 )
 from market_tape.venues import Emit
+from market_tape.venues.asked import Asked
 from market_tape.venues.lanes import HourlyLane, LaneFeed, LaneState
 
 PUBLIC_LINEAR_WS = "wss://stream.bybit.com/v5/public/linear"
@@ -323,6 +324,8 @@ class BybitAdapter:
         self.depths: dict[str, int] = {}
         #: The REST lane's stamps and health: the adapter's, so they outlive a lane restart.
         self.lane_state = LaneState()
+        #: What this adapter's connections were asked for and the venue has not granted.
+        self.asked = Asked()
 
     # ---------------------------------------------------------------- feeds
 
@@ -366,7 +369,14 @@ class BybitAdapter:
         return [topic for topic in topics if topic.startswith(("orderbook.", "tickers."))]
 
     def subscribe_messages(self, topics: list[str]) -> list[str]:
-        return [json.dumps({"op": "subscribe", "args": topics[start : start + 10]}) for start in range(0, len(topics), 10)]
+        messages = []
+        for start in range(0, len(topics), 10):
+            chunk = topics[start : start + 10]
+            messages.append(json.dumps({"req_id": str(self.asked.ask(chunk)), "op": "subscribe", "args": chunk}))
+        return messages
+
+    def overdue_topics(self, seconds: float) -> dict[str, tuple[int, bool]]:
+        return self.asked.overdue(seconds)
 
     def ping_message(self) -> str:
         return json.dumps({"op": "ping"})
@@ -375,6 +385,7 @@ class BybitAdapter:
         return self.subscribe_messages(topics)
 
     def remove_messages(self, topics: list[str]) -> list[str]:
+        self.asked.forget(topics)
         return [json.dumps({"op": "unsubscribe", "args": topics[start : start + 10]}) for start in range(0, len(topics), 10)]
 
     def rest_lane(
@@ -406,7 +417,7 @@ class BybitAdapter:
         return [thread]
 
     def lane_status(self) -> dict[str, Any]:
-        return {"rest": self.lane_state.status()}
+        return {"rest": self.lane_state.status(), "subscriptions": self.asked.status()}
 
     # --------------------------------------------------------------- tables
 
@@ -503,11 +514,18 @@ class BybitAdapter:
         # A live feed's rule for an operation's acknowledgement.
         # A refused subscribe's topics carry no rows until a later subscribe of them is accepted.
         code = message.get("ret_code", message.get("retCode"))
+        request = str(message.get("req_id") or message.get("reqId") or "")
+        ident = int(request) if request.isdigit() else None
         if message.get("success", code == 0) and code in (None, 0):
+            if ident is not None:
+                self.asked.accepted(ident)
             return
-        logging.warning(
-            "bybit refused a subscription: %s", message.get("ret_msg") or message.get("retMsg") or "no reason given"
-        )
+        why = str(message.get("ret_msg") or message.get("retMsg") or "no reason given")
+        named = self.asked.refused(ident, why)
+        if len(named) == 1 and "already subscribed" in why.lower():
+            self.asked.granted(named)  # asked for alone, and there before
+            return
+        logging.warning("bybit refused a subscription%s: %s", f" of {', '.join(named)}" if named else "", why)
 
     def _book(
         self, message: Mapping[str, Any], topic: str, received_ns: int, received_mono_ns: int

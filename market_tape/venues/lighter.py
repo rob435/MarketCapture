@@ -80,6 +80,7 @@ from market_tape.jsonfast import loads as fast_loads
 from market_tape.registry import CHAIN_LINKED, VenueSpec
 from market_tape.schema import Number, liquidation_row, ticker_row, trade_row, typed_book_row
 from market_tape.venues import Emit
+from market_tape.venues.asked import Asked
 from market_tape.venues.lanes import HourlyLane, LaneFeed, LaneState, RestBudget
 from market_tape.venues.lighter_rest import (
     CRYPTO_STRATEGY_INDEX,
@@ -165,11 +166,9 @@ class LighterAdapter:
         #: Tape symbol to market id, never forgetting one, and the id as a channel spells it to tape symbol.
         self.market_ids: dict[str, int] = {}
         self.symbols: dict[str, str] = {}
-        #: Topic to the market id its last subscribe named, and to when that was, until the venue answers it.
+        #: Topic to the market id its last subscribe named; and the topics the venue has not granted.
         self.subscribed: dict[str, int] = {}
-        self.unanswered: dict[str, float] = {}
-        self.refusals = 0
-        self.last_refusal = ""
+        self.asked = Asked()
         #: Symbol to its book's last nonce, and the books whose chain broke since their last snapshot.
         self.nonces: dict[str, int] = {}
         self.broken: set[str] = set()
@@ -232,7 +231,7 @@ class LighterAdapter:
                 logging.warning("lighter lists no market for %s; %s is not subscribed", symbol, topic)
                 continue
             self.subscribed[topic] = ident
-            self.unanswered[topic] = time.monotonic()
+            self.asked.ask((topic,))
             messages.append(_message("subscribe", channel, ident))
         return messages
 
@@ -244,7 +243,7 @@ class LighterAdapter:
         for topic in topics:
             channel, _, symbol = topic.partition("/")
             ident = self.subscribed.pop(topic, self.market_ids.get(symbol))
-            self.unanswered.pop(topic, None)
+            self.asked.forget((topic,))
             if ident is not None:
                 messages.append(_message("unsubscribe", channel, ident))
         return messages
@@ -299,24 +298,14 @@ class LighterAdapter:
         thread.start()
         return [thread]
 
-    def overdue_topics(self, seconds: float) -> list[str]:
-        """The topics asked for over `seconds` ago that the venue has not
-        answered: a refusal names no channel, so silence is all that tells."""
-
-        before = time.monotonic() - seconds
-        return [topic for topic, asked in list(self.unanswered.items()) if asked <= before]
+    def overdue_topics(self, seconds: float) -> dict[str, tuple[int, bool]]:
+        return self.asked.overdue(seconds)
 
     def lane_status(self) -> dict[str, Any]:
-        waiting = list(self.unanswered.values())
         return {
             "rest": self.lane_state.status(),
             "rest_budget": self.rest_budget.status(time.time_ns()),
-            "subscriptions": {
-                "unanswered": len(waiting),
-                "longest_wait_seconds": round(time.monotonic() - min(waiting), 1) if waiting else 0.0,
-                "refusals": self.refusals,
-                "last_refusal": self.last_refusal,
-            },
+            "subscriptions": self.asked.status(),
         }
 
     # --------------------------------------------------------------- tables
@@ -412,13 +401,13 @@ class LighterAdapter:
             raise ValueError(f"a Lighter {kind} frame of unknown channel {message.get('channel')!r}")
         rows = read(message, symbol, int(ident), state == "subscribed", received_ns, received_mono_ns)
         if state == "subscribed":
-            self.unanswered.pop(f"{channel}/{symbol}", None)
+            self.asked.answered(f"{channel}/{symbol}")
         return rows
 
     def _refused(self, error: Any) -> None:
-        self.refusals += 1
-        self.last_refusal = str(error)[:200]
-        logging.warning("lighter refused a message: %s", self.last_refusal)
+        why = str(error)[:200]
+        self.asked.refused(None, why)
+        logging.warning("lighter refused a message: %s", why)
 
     def _book(
         self, message: Mapping[str, Any], symbol: str, ident: int, snapshot: bool, received_ns: int, mono_ns: int

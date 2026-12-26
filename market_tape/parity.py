@@ -7,7 +7,7 @@ have replaced.
 
 | Type | Compared as |
 | --- | --- |
-| `trades` | by trade id, then side, price, amount and `timestamp`; a trade without an id by those four, counted |
+| `trades` | by trade id, then side, price, amount and `timestamp`; a trade without an id by those four, counted. An id of ours Tardis lacks is a trade it lost: counted, never held against us |
 | `liquidations` | by `timestamp`, side, price and amount, counted: two equal ones are two |
 | `derivative_ticker`, `book_ticker`, `quotes` | the values each venue `timestamp` ended on. A stamp one side lacks is counted apart from a stamp whose values differ |
 | `incremental_book_L2` | both books rebuilt, snapshot rows of one receipt replacing the book, and their best `levels` a side read every `grid_seconds` of venue time. The messages may differ (another snapshot instant); the book they build may not. Two update speeds do read differently at an instant between two updates |
@@ -15,14 +15,16 @@ have replaced.
 Numbers are compared as decimals: `1.0500` is `1.05`, and a digit lost is a
 difference. Tardis reads each into a double, so a value of ours with more digits
 than one carries (OKX's open interest) is compared as the double it is nearest. `missing` is what Tardis has and we lack, `extra`
-the reverse, `differ` what both have and state differently; `missing_hours`
+the reverse, `differ` what both have and state differently; `doubtful` is the part
+of `extra` that may be one thing written twice; `missing_hours`
 counts the missing by UTC hour, which is where to look for a gap of ours.
 `lag_ms` is the median of `local_timestamp - timestamp` of each side, and
 `later_ms` the median of ours less theirs over matched trades: how much
 further from the venue our host stands.
 
-A file passes when nothing differs and what is missing is at most `tolerance`
-of Tardis's rows. A day opened by Tardis with a file we lack fails, and so
+A file passes when nothing differs, and what is missing and what is doubtful are
+each at most `tolerance` of Tardis's rows. A book is compared from the first row of
+Tardis's file to the last of either: one of ours that begins later is missing until then. A day opened by Tardis with a file we lack fails, and so
 does a pair where either side has no row to compare. The exit is 0 when every
 file passes, 1 when one does not, 2 when a root or a file cannot be read.
 """
@@ -90,6 +92,7 @@ class FileParity:
     missing: int = 0
     extra: int = 0
     differ: int = 0
+    doubtful: int = 0
     lag_ms: tuple[float | None, float | None] = (None, None)
     later_ms: float | None = None
     missing_hours: dict[str, int] = field(default_factory=dict)
@@ -115,6 +118,8 @@ class FileParity:
             self.why = f"{self.differ} differ"
         elif self.missing > tolerance * (self.matched + self.missing):
             self.why = f"{self.missing} missing"
+        elif self.doubtful > tolerance * (self.matched + self.missing):
+            self.why = f"{self.doubtful} of ours that Tardis lacks, and may be repeats"
         else:
             self.passed = True
 
@@ -194,7 +199,8 @@ def _trades(result: FileParity, ours: Path, theirs: Path) -> None:
         if mine[0] != value:
             result.differ += 1
             result.example(f"id {ident}: ours {','.join(mine[0])}, theirs {','.join(value)}")
-    result.extra = len(held) + sum(loose.values())
+    result.doubtful = sum(loose.values())
+    result.extra = len(held) + result.doubtful
     result.lag_ms = (_median(lags[0]), _median(lags[1]))
     result.later_ms = _median(later)
 
@@ -216,7 +222,7 @@ def _liquidations(result: FileParity, ours: Path, theirs: Path) -> None:
         else:
             result.miss(int(cells[2]))
             result.example(f"missing {','.join(value)}")
-    result.extra = sum(counted.values())
+    result.extra = result.doubtful = sum(counted.values())
     result.lag_ms = (_median(lags[0]), _median(lags[1]))
 
 
@@ -249,7 +255,7 @@ def _stamped(result: FileParity, ours: Path, theirs: Path) -> None:
             result.differ += 1
             parts = [f"{name} {a or 'none'}/{b or 'none'}" for name, a, b in zip(names, held, value) if a != b]
             result.example(f"at {stamp} ours/theirs: {', '.join(parts)}")
-    result.extra = len(mine)
+    result.extra = result.doubtful = len(mine)
     result.lag_ms = (_median(my_lags), _median(their_lags))
 
 
@@ -308,8 +314,8 @@ class _BookFile:
 def _book(result: FileParity, ours: Path, theirs: Path, levels: int, grid_us: int) -> None:
     mine, their = _BookFile(ours), _BookFile(theirs)
     if mine.first_us is not None and their.first_us is not None:
-        instant = max(mine.first_us, their.first_us) // grid_us * grid_us + grid_us
-        # The grid ends with the shorter file: what only one side reached is missing or extra.
+        # From Tardis's first row until both files end: what only one side reached is missing or extra.
+        instant = their.first_us // grid_us * grid_us + grid_us
         while not (mine.ended and their.ended):
             mine.advance(instant)
             their.advance(instant)

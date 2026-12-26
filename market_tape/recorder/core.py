@@ -445,6 +445,8 @@ class Recorder:
             on_disconnect=self._on_shard_disconnect,
             on_reset=self._on_chain_reset,
             pacer=self.pacer,
+            on_dark=self._on_dark,
+            on_subscribed=self._on_subscribed,
         )
         if self.links is not None:
             shard.on_take = self._on_take
@@ -580,7 +582,15 @@ class Recorder:
             self.resync_now.set()
 
     def _on_shard_connect(self, shard: Shard) -> None:
-        self.coverage.connected(shard.index, shard.tier, list(shard.topics), time.time_ns(), leg=shard.leg)
+        """The socket is open, and carries nothing yet: a topic that joined the shard meanwhile is dark too."""
+
+        self.coverage.disconnected(shard.index, shard.tier, list(shard.topics), time.time_ns(), leg=shard.leg)
+
+    def _on_subscribed(self, shard: Shard, topics: list[str]) -> None:
+        self.coverage.subscribed(shard.index, topics, time.time_ns())
+
+    def _on_dark(self, shard: Shard, topics: list[str], since_ns: int) -> None:
+        self.coverage.dark(shard.index, shard.tier, topics, since_ns, leg=shard.leg)
 
     def _on_shard_disconnect(self, shard: Shard) -> None:
         self.coverage.disconnected(shard.index, shard.tier, list(shard.topics), time.time_ns(), leg=shard.leg)
@@ -1372,6 +1382,7 @@ class Recorder:
             written_rows=self.written_rows,
             dropped_frames=self.dropped_frames,
             disk_dropped_frames=self.disk_dropped_frames,
+            merge_faults=self.links.faults if self.links is not None else 0,
         )
         while now_ns >= self.coverage.hour_end_ns:
             self._to_meta(functools.partial(self._write_coverage, self.coverage.roll(self.coverage.hour_end_ns)))
@@ -1439,12 +1450,10 @@ class Recorder:
             logging.info("re-anchored %d book and ticker topics for %s", sent, this_hour)
 
     def _ask_again(self) -> None:
-        """Subscribe again what the venue never answered, on a venue that tells."""
+        """Account for the topics a venue has not granted, and ask for them again."""
 
         budget = self.topics_per_tick
         for shard in self._all_shards():
-            if budget <= 0:
-                return
             budget -= shard.ask_again(budget)
 
     def _may_reanchor(self, shard: Shard, this_hour: str, now_ns: int) -> bool:
@@ -1503,6 +1512,7 @@ class Recorder:
         status["legs"] = legs
         status["topics"] = {"both": counts.count(2), "one": counts.count(1), "none": counts.count(0)}
         status["holding"] = len(self.links.merger.holds)
+        status["merge_faults"] = self.links.faults
         return status
 
     def _queue_wait_status(self) -> dict[str, Any]:

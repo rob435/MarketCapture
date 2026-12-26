@@ -73,10 +73,11 @@ from market_tape import raw
 from market_tape.config import CaptureConfig, ConfigError, parse_config
 from market_tape.coverage import CoverageFold
 from market_tape.jsonfast import loads
-from market_tape.load import META, HostRoot, Source, SourceError, hour_range, iter_coverage, open_source
+from market_tape.load import META, HostRoot, Source, SourceError, hour_range, iter_coverage, iter_rows, open_source
 from market_tape.pack import SHIPPED_NAME
 from market_tape.recorder.books import BookTopics
 from market_tape.recorder.links import Links, twin_adapter
+from market_tape.schema import KIND_BOOK_DELTA, KIND_BOOK_SNAPSHOT
 from market_tape.storage import (
     META_DIRECTORY,
     REBUILD_DIRECTORY,
@@ -211,6 +212,26 @@ class _StagedWriter(SegmentWriter):
 # ----------------------------------------------------------------- the hour
 
 
+class Loose:
+    """Counts, by symbol, the book changes that follow no book: a flagged gap
+    and every change after it until the book's next whole one."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, int] = {}
+        self.broken: set[tuple[str, Any]] = set()
+
+    def take(self, row: Mapping[str, Any]) -> None:
+        kind = row.get("kind")
+        if kind == KIND_BOOK_DELTA:
+            book = (str(row.get("symbol") or "").upper(), row.get("depth"))
+            if row.get("sequence_gap"):
+                self.broken.add(book)
+            if book in self.broken:
+                self.rows[book[0]] = self.rows.get(book[0], 0) + 1
+        elif kind == KIND_BOOK_SNAPSHOT and self.broken:
+            self.broken.discard((str(row.get("symbol") or "").upper(), row.get("depth")))
+
+
 @dataclass
 class Rebuilt:
     """One hour rebuilt, in its stage."""
@@ -226,6 +247,8 @@ class Rebuilt:
     lost_frames: int = 0
     #: Why the journal may hold less than the recorder wrote; empty when it holds all of the hour.
     missing: list[str] = field(default_factory=list)
+    #: Of `rows`, the book changes no reader can apply, by symbol (`Loose`).
+    loose: dict[str, int] = field(default_factory=dict)
 
     @property
     def rows(self) -> int:
@@ -295,6 +318,7 @@ class _Rebuild:
         #: Symbols whose rows have moved on to the next hour: a row of theirs
         #: behind that one is stamped with it, as `SegmentWriter.append` does.
         self.moved_on: set[str] = set()
+        self.loose = Loose()
 
     # ---------------------------------------------------------- the replay
 
@@ -439,6 +463,7 @@ class _Rebuild:
         if symbol in self.moved_on:
             return
         writer.append(row)
+        self.loose.take(row)
         recorder.rows += 1
 
     # ------------------------------------------------- what else it says
@@ -654,6 +679,7 @@ def rebuild_hour(
         malformed_frames=sum(recorder.malformed_frames for recorder in rebuild.recorders),
         lost_frames=sum(recorder.lost_frames for recorder in rebuild.recorders),
         missing=rebuild.missing(records),
+        loose=rebuild.loose.rows,
         coverage=rebuild.coverage(records, accounts),
     )
     day, _, name = hour.partition("T")
@@ -687,18 +713,37 @@ def held_records(source: Source, hour: str) -> dict[str, int]:
     return found
 
 
+def held_loose(source: Source, hour: str) -> dict[str, int]:
+    """`Loose` over the tape the source holds of an hour: a read of its books."""
+
+    loose = Loose()
+    for row in iter_rows(source, [hour], kinds=(KIND_BOOK_SNAPSHOT, KIND_BOOK_DELTA), typed=False):
+        loose.take(row)
+    return loose.rows
+
+
+def usable(records: Mapping[str, int], loose: Mapping[str, int]) -> dict[str, int]:
+    return {symbol: count - loose.get(symbol, 0) for symbol, count in records.items()}
+
+
 def worse(rebuilt: Rebuilt, held: Mapping[str, int]) -> str | None:
     """Why the hour should stay as it is: a journal missing part of it gives
-    back no more rows than it lacks. None when the rebuilt hour is the better one."""
+    back no more than it lacks, counted in rows a reader can use (`usable`, as
+    `held` is). A rebuild that gains nothing is no reason to touch the tape: the
+    part it lacks may be what its first books stood on. None when the rebuilt
+    hour is the better one."""
 
     if not rebuilt.missing:
         return None
-    records = rebuilt.records()
+    records = usable(rebuilt.records(), rebuilt.loose)
     gained = sum(max(0, count - held.get(symbol, 0)) for symbol, count in records.items())
     lacking = sum(max(0, count - records.get(symbol, 0)) for symbol, count in held.items())
-    if not lacking or gained > lacking:
+    if gained > lacking:
         return None
-    return f"the journal is missing part of it ({'; '.join(rebuilt.missing)}): {lacking} rows fewer, {gained} more than the tape has"
+    return (
+        f"the journal is missing part of it ({'; '.join(rebuilt.missing)}): "
+        f"{lacking} usable rows fewer, {gained} more than the tape has"
+    )
 
 
 # --------------------------------------------------------------- the change
@@ -812,8 +857,17 @@ def build(root: Path, hour: str, *, force: bool = False, config: CaptureConfig |
     source = HostRoot(root)
     day, _, name = hour.partition("T")
     mark = read_repair_mark(root / day / name / META_DIRECTORY / REPAIR_MARK) or {}
-    rebuilt = rebuild_hour(source, hour, stage_of(root, hour), accounts=mark.get("recorders") or (), config=config)
-    refused = None if force else worse(rebuilt, held_records(source, hour))
+    stage = stage_of(root, hour)
+    if not force and hour in shipped_hours(root):
+        # Another tape here than the one shipped would be known to nobody, and go with the window.
+        stage.mkdir(parents=True, exist_ok=True)
+        shipped: dict[str, Any] = {"hour": hour, "refused": "it has shipped; `renormalize --out` rebuilds it under another root"}
+        atomic_json(stage / RESULT_NAME, shipped)
+        return shipped
+    rebuilt = rebuild_hour(source, hour, stage, accounts=mark.get("recorders") or (), config=config)
+    refused = None
+    if not force and rebuilt.missing:
+        refused = worse(rebuilt, usable(held_records(source, hour), held_loose(source, hour)))
     result = {
         "hour": hour,
         "refused": refused,
@@ -889,8 +943,8 @@ def repair_root(root: Path, manifest: Manifest, *, now: float) -> dict[str, int]
             continue
         try:
             done = install_built(root, manifest, build(root, hour))
-        except (RuntimeError, ConfigError, raw.JournalError, OSError, subprocess.SubprocessError) as exc:
-            logger.error("%s stays as it is: %s", hour, exc)
+        except Exception as exc:  # one hour that cannot be rebuilt holds back no other, nor the tape
+            logger.error("%s stays as it is: %s: %s", hour, type(exc).__name__, exc)
             shutil.rmtree(stage_of(root, hour), ignore_errors=True)
             done = False
         if not done:

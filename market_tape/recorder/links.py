@@ -25,11 +25,18 @@ second link's adapter behind, so it is done only where that cannot matter: for a
 change of a `consecutive` book, whose ids the merge reads for itself, and for
 every frame of an adapter that says its rows need nothing but their frame
 (`rows_stand_alone = True`; a change's `sequence_gap` and `previous_*` aside).
+
+**A fault in the merge ends neither the writer nor a rebuild.** What it held goes
+out if it still can, and a fresh merge goes on with the connections the old one
+knew (`faults` counts them, in `status.json` and the hour's coverage record).
+It no longer knows what the slower link has yet to repeat, so rows of that
+moment may be on the tape twice.
 """
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping
+import logging
+from typing import Any, Callable, Iterable, Mapping
 
 from market_tape.config import Feed
 from market_tape.merge import Merger, Rows, Side, Topics
@@ -78,6 +85,10 @@ class Links:
         #: How far the wall clock stood ahead of the monotonic one at the last
         #: frame read: what a lane's row, which has the wall clock alone, is timed by.
         self.ahead_ns: int | None = None
+        #: Times the merge failed and was begun afresh.
+        self.faults = 0
+        #: Rows let go where none can be handed back: the next frame's go out behind them.
+        self.owed: list[Row] = []
 
     def _topics(self, row: Row) -> Topics:
         adapter = self.adapters[0]
@@ -85,6 +96,29 @@ class Links:
         names = adapter.topics(row["symbol"], (Feed(name, arg or None),))
         based = getattr(adapter, "rest_based_topics", None)
         return Topics(tuple(names), bool(adapter.anchored_topics(names)), callable(based) and bool(based(names)))
+
+    def _guarded(self, step: Callable[..., list[Row]], *arguments: Any) -> list[Row]:
+        try:
+            return step(*arguments)
+        except Exception:
+            return self._afresh()
+
+    def _afresh(self) -> list[Row]:
+        """Called as a fault is handled: what the merge held, and another in its place."""
+
+        self.faults += 1
+        logging.exception("the merge of two links failed (%d since start) and begins afresh", self.faults)
+        failed = self.merger
+        try:
+            rows = failed.flush()
+        except Exception:  # what it held is lost with it
+            rows = []
+        self.merger = Merger(failed.chain, self._topics, hourly=failed.hourly)
+        self.merger.asks = failed.asks
+        for ident, link in failed.open.items():
+            self.merger.known(ident, link.leg.index, None if link.any else list(link.topics))
+        self.brought, self.brought_before = {}, {}
+        return rows
 
     # -------------------------------------------------------------- frames
 
@@ -101,7 +135,11 @@ class Links:
         if mono_ns >= self.merger.due:
             return None  # something held has waited long enough, and goes out ahead of it
         stream, written = found
-        return stream.again(link, written)
+        try:
+            return stream.again(link, written)
+        except Exception:
+            self.owed += self._afresh()
+            return None
 
     def take(self, link: int, payload: bytes, wall_ns: int, mono_ns: int) -> tuple[list[Row], list[Row]]:
         """Any other frame: the rows its own leg's adapter makes of it, which
@@ -110,14 +148,20 @@ class Links:
         self.ahead_ns = wall_ns - mono_ns
         merger = self.merger
         leg = self.legs[link]
-        early: list[Row] | None = None
+        early: list[Row] = []
+        if self.owed:
+            early, self.owed = self.owed, []
         if link not in merger.open:
             merger.known(link, leg, new_ns=mono_ns if link in self.new else None)
             self.unsaid.add(link)
         if mono_ns >= merger.due:
-            early = merger.expire(mono_ns)
+            early += self._guarded(merger.expire, mono_ns)
+            merger = self.merger
         rows = self.normalizers[leg](payload, wall_ns, mono_ns)
-        out = merger.take(link, rows, mono_ns)
+        try:
+            out = merger.take(link, rows, mono_ns)
+        except Exception:
+            return rows, [*early, *self._afresh(), *rows]
         if out is rows and self.changes_alone and rows:
             # Every row of it written as it came: remembered for when the other link brings it.
             side = merger.side
@@ -138,6 +182,9 @@ class Links:
     def event(self, said: Mapping[str, Any], wall_ns: int) -> list[Row]:
         """What becomes of the tape as a connection opens, subscribes or ends."""
 
+        return self._guarded(self._event, said, wall_ns)
+
+    def _event(self, said: Mapping[str, Any], wall_ns: int) -> list[Row]:
         merger = self.merger
         if said["event"] == STAND:
             for link, leg, topics in said["links"]:
@@ -180,16 +227,17 @@ class Links:
 
         if self.ahead_ns is None or wall_ns - self.ahead_ns < self.merger.due:
             return []
-        return self.merger.expire(wall_ns - self.ahead_ns)
+        return self._guarded(self.merger.expire, wall_ns - self.ahead_ns)
 
     def idle(self, mono_ns: int) -> list[Row]:
         """The same with nothing coming in."""
 
         mono_ns -= IDLE_MARGIN_NS
-        return self.merger.expire(mono_ns) if mono_ns >= self.merger.due else []
+        return self._guarded(self.merger.expire, mono_ns) if mono_ns >= self.merger.due else []
 
     def close(self) -> list[Row]:
-        return self.merger.flush()
+        owed, self.owed = self.owed, []
+        return [*owed, *self._guarded(self.merger.flush)]
 
     def take_tables(self, tables: Mapping[str, Any]) -> None:
         """The venue's tables, for the adapters that read frames by them."""

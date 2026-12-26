@@ -575,7 +575,7 @@ def test_a_restarted_bybit_lane_writes_nothing_twice(monkeypatch: pytest.MonkeyP
     before = len(emitted)
     assert lane(threading.Event(), wanted).pass_once() == {"funding": 0, "account_ratio": 26, "failures": 0}
     assert len(set(keys(emitted))) == len(emitted) == before + 26
-    assert adapter.lane_status() == {"rest": adapter.lane_state.status()}
+    assert adapter.lane_status()["rest"] == adapter.lane_state.status()
 
 
 def test_start_lanes_runs_the_hourly_lane_beside_the_snapshot_and_poll_lanes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -593,7 +593,7 @@ def test_start_lanes_runs_the_hourly_lane_beside_the_snapshot_and_poll_lanes(mon
     assert [thread.name for thread in threads] == ["tape-binance-depth", "tape-lane-binance-rest", "tape-binance-oi-60s"]
     assert not any(thread.is_alive() for thread in threads)
     assert adapter.rest_lane({"BTCUSDT": feeds("trades", "book:1")}, lambda row: True, stop) is None
-    assert set(adapter.lane_status()) == {"depth_snapshots", "rest", "rest_budget"}
+    assert set(adapter.lane_status()) == {"depth_snapshots", "rest", "rest_budget", "subscriptions"}
 
 
 def test_the_pacing_keeps_a_whole_universe_under_the_venues_limits() -> None:
