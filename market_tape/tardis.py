@@ -6,7 +6,7 @@
 <out>/<exchange>/exports.jsonl                           a line per exported symbol-day: its hours, rows, counts
 ```
 
-`<exchange>` is Tardis's name for the venue (`EXCHANGES`): `bybit`, and
+`<exchange>` is Tardis's name for the venue (its spec's `tardis_exchange`): `bybit`, and
 `binance-futures` for Binance USD-M. The headers are Tardis's documented ones
 (`COLUMNS`), every time is microseconds since the epoch, `timestamp` the
 venue's stamp and `local_timestamp` the recorder's receive stamp, and a day
@@ -55,7 +55,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from market_tape.book import chains
 from market_tape.load import META, Source, iter_rows, open_source
+from market_tape.registry import CHAIN_SNAPSHOT_LANE, VENUES, venue_spec
 from market_tape.schema import (
     KIND_BOOK_DELTA,
     KIND_BOOK_SNAPSHOT,
@@ -64,14 +66,10 @@ from market_tape.schema import (
     KIND_TRADE,
 )
 
-__all__ = ["COLUMNS", "EXCHANGES", "TYPES", "ExportError", "day_range", "export_days", "export_symbol_day"]
+__all__ = ["COLUMNS", "TYPES", "ExportError", "day_range", "export_days", "export_symbol_day"]
 
 logger = logging.getLogger(__name__)
 
-#: Tardis's exchange id for each venue the recorder records.
-EXCHANGES: Mapping[str, str] = {"bybit": "bybit", "binance": "binance-futures"}
-#: The book whose rows become `incremental_book_L2`, per venue, unless the caller names one.
-DEFAULT_BOOK_DEPTH: Mapping[str, int] = {"bybit": 50, "binance": 1000}
 #: Tardis's documented header of each type (docs.tardis.dev/downloadable-csv-files).
 COLUMNS: Mapping[str, tuple[str, ...]] = {
     "incremental_book_L2": ("exchange", "symbol", "timestamp", "local_timestamp", "is_snapshot", "side", "price", "amount"),
@@ -272,7 +270,7 @@ class _L2:
     describes the venue's book."""
 
     out: _Out
-    venue: str
+    chain: str
     based: bool = False
     last_update_id: int = 0
     #: Binance: the snapshot's id while its first diff is still awaited, else 0.
@@ -284,21 +282,23 @@ class _L2:
 
     def take(self, row: Mapping[str, Any]) -> None:
         if row.get("kind") == KIND_BOOK_SNAPSHOT:
-            if self.venue == "binance":
+            if self.chain == CHAIN_SNAPSHOT_LANE:
                 self._binance_snapshot(row)
             else:
                 self._emit(row, True)
                 self.based = True
                 self.last_update_id = int(row.get("update_id") or 0)
             return
-        if self.venue == "binance":
+        if self.chain == CHAIN_SNAPSHOT_LANE:
             self._binance_diff(row)
             return
         if not self.based:
             self.unbased_rows += 1
             return
         update_id = int(row.get("update_id") or 0)
-        if row.get("sequence_gap") or update_id != self.last_update_id + 1:
+        if row.get("sequence_gap") or not chains(
+            self.chain, int(row.get("previous_update_id") or 0), update_id, self.last_update_id
+        ):
             self.based = False
             self.unbased_rows += 1
             return
@@ -375,7 +375,7 @@ class _Top:
     """One symbol's depth-1 book as `book_ticker` rows."""
 
     out: _Out
-    venue: str
+    chain: str
     bids: dict[float, tuple[str, str]] = field(default_factory=dict)
     asks: dict[float, tuple[str, str]] = field(default_factory=dict)
     based: bool = False
@@ -388,7 +388,11 @@ class _Top:
             self.bids.clear()
             self.asks.clear()
             self.based = True
-        elif not self.based or row.get("sequence_gap") or update_id != self.last_update_id + 1:
+        elif (
+            not self.based
+            or row.get("sequence_gap")
+            or not chains(self.chain, int(row.get("previous_update_id") or 0), update_id, self.last_update_id)
+        ):
             self.based = False
             self.unbased_rows += 1
             return
@@ -470,14 +474,15 @@ def export_symbol_day(
     files' receipts under `files`. Nothing is left behind on a failure."""
 
     venue = source.venue
-    if venue not in EXCHANGES:
+    if venue not in VENUES:
         raise ExportError(f"Tardis has no exchange for venue {venue!r}")
-    exchange = EXCHANGES[venue]
+    spec = venue_spec(venue)
+    exchange = spec.tardis_exchange
     wanted = tuple(dict.fromkeys(types))
     unknown = [name for name in wanted if name not in COLUMNS]
     if unknown:
         raise ExportError(f"no such type {unknown[0]!r}; types are {', '.join(TYPES)}")
-    depth = DEFAULT_BOOK_DEPTH[venue] if book_depth is None else int(book_depth)
+    depth = spec.tardis_book_depth if book_depth is None else int(book_depth)
     if hours is None:
         held = set(source.hours())
         hours = [hour for hour in (f"{day}T{index:02d}" for index in range(24)) if hour in held]
@@ -493,8 +498,8 @@ def export_symbol_day(
         )
         for name in wanted
     }
-    book = _L2(outs["incremental_book_L2"], venue) if "incremental_book_L2" in outs else None
-    top = _Top(outs["book_ticker"], venue) if "book_ticker" in outs and depth != 1 else None
+    book = _L2(outs["incremental_book_L2"], spec.book_chain) if "incremental_book_L2" in outs else None
+    top = _Top(outs["book_ticker"], spec.book_chain) if "book_ticker" in outs and depth != 1 else None
     ticker = _Ticker(outs["derivative_ticker"]) if "derivative_ticker" in outs else None
     trades = outs.get("trades")
     liquidations = outs.get("liquidations")
@@ -610,9 +615,9 @@ def export_days(
 
     out = Path(out)
     source = open_source(spec, cache_dir=cache_dir, venue=venue)
-    if source.venue not in EXCHANGES:
+    if source.venue not in VENUES:
         raise ExportError(f"Tardis has no exchange for venue {source.venue!r}")
-    exchange = EXCHANGES[source.venue]
+    exchange = venue_spec(source.venue).tardis_exchange
     wanted_types = tuple(dict.fromkeys(types))
     unknown = [name for name in wanted_types if name not in COLUMNS]
     if unknown:

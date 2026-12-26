@@ -8,11 +8,13 @@ chains onto what is already there; when it does not, the book is bad until the
 next snapshot, because a missed delta leaves levels that no later message will
 ever correct.
 
-What chaining means is the venue's own rule:
+What chaining means is the venue's own rule (`market_tape.registry`, `book_chain`):
 
 - Bybit numbers every book message per topic; a delta chains when its
   `update_id` is exactly one above the last one applied, and `seq` orders
   topics against each other rather than deltas within one.
+- Venues that name the row before (`linked`) chain when `previous_update_id`
+  is the last `update_id` applied.
 - Binance's snapshot is fetched over REST while the deltas already flow over
   the socket, so on the tape the snapshot row lands after diffs it does not
   cover and may itself be a little stale. Diffs that arrive while the book has
@@ -49,6 +51,7 @@ from array import array
 from collections import deque
 from typing import Any, Iterator
 
+from market_tape.registry import CHAIN_CONSECUTIVE, CHAIN_LINKED, CHAIN_SNAPSHOT_LANE, CHAIN_WHOLE, book_chain
 from market_tape.schema import BookRow
 
 #: Diffs held while a Binance book waits for a snapshot it can chain onto:
@@ -57,6 +60,15 @@ HELD_DELTAS = 12_000
 #: Diffs a good Binance book keeps after applying them, to re-base onto a
 #: snapshot that lands behind them: two minutes of the 100 ms stream.
 RECENT_DELTAS = 1_200
+
+
+def chains(chain: str, previous_update_id: int, update_id: int, last_update_id: int) -> bool:
+    """Whether a delta follows the row that left the book at `last_update_id`,
+    for a book whose snapshots come on its own stream."""
+
+    if chain == CHAIN_LINKED:
+        return previous_update_id == last_update_id
+    return chain != CHAIN_WHOLE and update_id == last_update_id + 1
 
 
 class _Diff:
@@ -90,6 +102,7 @@ class Book:
         self.symbol: str | None = None
         self.venue: str | None = None
         self.depth: int | None = None
+        self.chain = CHAIN_CONSECUTIVE
         self.last_update_id = 0
         self.snapshot_update_id = 0
         self.rows_applied = 0
@@ -116,6 +129,7 @@ class Book:
             self.symbol = row.symbol
             self.venue = row.venue
             self.depth = row.depth
+            self.chain = book_chain(row.venue)
         elif row.symbol != self.symbol:
             raise ValueError(f"this book is {self.symbol}, not {row.symbol}")
         elif row.depth != self.depth:
@@ -125,7 +139,7 @@ class Book:
         return self._take_delta(row)
 
     def _take_snapshot(self, row: BookRow) -> bool:
-        if row.venue == "binance" and self._valid:
+        if self.chain == CHAIN_SNAPSHOT_LANE and self._valid:
             if self._rebase(row):
                 self.rows_applied += 1
             else:
@@ -136,9 +150,9 @@ class Book:
         self._asks = {price: size for price, size in row.asks if size > 0}
         self.last_update_id = row.update_id
         self.snapshot_update_id = row.update_id
-        self._awaiting_first_delta = row.venue == "binance"
+        self._awaiting_first_delta = self.chain == CHAIN_SNAPSHOT_LANE
         self._valid = True
-        if row.venue == "binance":
+        if self.chain == CHAIN_SNAPSHOT_LANE:
             self._recent.clear()
             self._replay()
         return self._valid
@@ -189,7 +203,7 @@ class Book:
         return True
 
     def _take_delta(self, row: BookRow) -> bool:
-        if row.venue == "binance":
+        if self.chain == CHAIN_SNAPSHOT_LANE:
             diff = _Diff(row)
             if not self._valid:
                 self._held.append(diff)
@@ -200,7 +214,7 @@ class Book:
             return applied
         if not self._valid:
             return False
-        if row.sequence_gap or row.update_id != self.last_update_id + 1:
+        if row.sequence_gap or not chains(self.chain, row.previous_update_id, row.update_id, self.last_update_id):
             self._valid = False
             return False
         self._change(row)

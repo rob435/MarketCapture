@@ -61,6 +61,7 @@ from market_tape.recorder.live import LiveState, Sample, SymbolLive
 from market_tape.recorder.meter import ByteMeter
 from market_tape.recorder.queue import CHAIN_RESET, LANES, FrameQueue, QueueItem
 from market_tape.recorder.shard import LIVE_MESSAGE_SPACING_SECONDS, Shard, shard_topics
+from market_tape.registry import venue_spec
 from market_tape.schema import (
     KIND_BOOK_DELTA,
     KIND_BOOK_SNAPSHOT,
@@ -196,7 +197,9 @@ class Recorder:
                 self.static_symbols[tier.name] = tier.universe.symbols
             elif tier.universe.kind == "file":
                 assert tier.universe.path is not None
-                symbols = validate_symbols(load_symbol_file(tier.universe.path))
+                symbols = validate_symbols(
+                    load_symbol_file(tier.universe.path), venue_spec(config.venue.name).symbol_pattern
+                )
                 if not symbols:
                     raise ConfigError(f"tier {tier.name!r}: {tier.universe.path} names no symbols")
                 self.static_symbols[tier.name] = symbols

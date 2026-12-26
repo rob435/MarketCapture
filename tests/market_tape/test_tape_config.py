@@ -69,6 +69,7 @@ def test_every_feed_spells_itself_out() -> None:
     assert parse_feed("book:50") == Feed("book", "50")
     assert parse_feed("book:50").levels == 50
     assert parse_feed("book:1").text == "book:1"
+    assert parse_feed("book:full") == parse_feed("book:0") == Feed("book", "0")
     assert parse_feed("trades") == Feed("trades", None)
     assert parse_feed("trades").text == "trades"
     assert parse_feed("ticker") == Feed("ticker", None)
@@ -81,7 +82,7 @@ def test_every_feed_spells_itself_out() -> None:
     assert parse_feed("funding") == Feed("funding", None)
     assert parse_feed("account_ratio") == Feed("account_ratio", None)
 
-    for text in ("book", "book:0", "book:fifty", "kline", "trades:1", "ticker:x", "open_interest:0", "depth", "funding:8h", "account_ratio:5min"):
+    for text in ("book", "book:-1", "book:fifty", "kline", "trades:1", "ticker:x", "open_interest:0", "depth", "funding:8h", "account_ratio:5min"):
         with pytest.raises(ConfigError):
             parse_feed(text)
 

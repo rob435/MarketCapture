@@ -34,7 +34,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
-from market_tape.config import VENUES, Feed
+from market_tape.config import Feed
+from market_tape.registry import VENUES
 from market_tape.load import Source, _hour_key, _hour_text, iter_coverage, iter_rows
 from market_tape.schema import coverage_payload, feed_of_row
 from market_tape.storage import utc_day_hour

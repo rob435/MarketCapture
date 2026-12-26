@@ -144,8 +144,8 @@ def test_a_part_of_a_day_is_refused_unless_asked(tmp_path: Path, capsys: pytest.
 def test_unknown_type_and_venue_are_refused(tmp_path: Path) -> None:
     with pytest.raises(ExportError, match="no such type 'quotes'"):
         export_days(str(HOST), [DAY], tmp_path, allow_partial=True, types=["quotes"])
-    with pytest.raises(ExportError, match="no exchange for venue 'okx'"):
-        export_days(str(HOST), [DAY], tmp_path, allow_partial=True, venue="okx")
+    with pytest.raises(ExportError, match="no exchange for venue 'kraken'"):
+        export_days(str(HOST), [DAY], tmp_path, allow_partial=True, venue="kraken")
 
 
 # ------------------------------------------------------------------ the rules

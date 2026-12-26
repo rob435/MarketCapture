@@ -33,6 +33,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from market_tape.config import ConfigError, Feed
 from market_tape.jsonfast import loads as fast_loads
+from market_tape.registry import CHAIN_CONSECUTIVE, VenueSpec
 from market_tape.schema import (
     account_ratio_row,
     funding_row,
@@ -682,3 +683,13 @@ class BybitAdapter:
             except (TypeError, ValueError):
                 continue
         return output
+
+
+SPEC = VenueSpec(
+    name="bybit",
+    markets=("linear",),
+    adapter=BybitAdapter,
+    book_chain=CHAIN_CONSECUTIVE,
+    tardis_exchange="bybit",
+    tardis_book_depth=50,
+)

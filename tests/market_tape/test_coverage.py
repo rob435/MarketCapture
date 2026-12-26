@@ -336,10 +336,10 @@ def test_a_root_of_a_venue_no_adapter_records_reads_its_coverage(tmp_path: Path)
     record an hour, and may name a venue no adapter here records: its records
     carry no shard or disconnect, so its cells are read without a topic."""
 
-    root = tmp_path / "okx-swap"
+    root = tmp_path / "kraken-swap"
     root.mkdir()
     fold = CoverageFold(
-        venue="okx", market="swap", pid=4242, started_at_ns=BASE_NS, feeds={"deep": ("trades",)}, now_ns=BASE_NS
+        venue="kraken", market="swap", pid=4242, started_at_ns=BASE_NS, feeds={"deep": ("trades",)}, now_ns=BASE_NS
     )
     fold.members("deep", ["XUSDT"], BASE_NS)
     CoverageRecords(root, Manifest(root)).write(fold.roll(BASE_NS + HOUR_NS))

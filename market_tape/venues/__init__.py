@@ -27,6 +27,7 @@ import threading
 from typing import Any, Callable, Iterable, Mapping, Protocol
 
 from market_tape.config import CaptureConfig, ConfigError, Feed
+from market_tape.registry import venue_spec
 
 #: Hands a lane's row to the writer: False when it was dropped (the capture
 #: queue had no room), so a lane that must have the row can ask for it again.
@@ -109,15 +110,7 @@ class VenueAdapter(Protocol):
 
 
 def adapter_for(name: str, *, market: str, ws_url: str | None = None, rest_url: str | None = None) -> VenueAdapter:
-    if name == "bybit":
-        from market_tape.venues.bybit import BybitAdapter
-
-        return BybitAdapter(market=market, ws_url=ws_url, rest_url=rest_url)
-    if name == "binance":
-        from market_tape.venues.binance import BinanceAdapter
-
-        return BinanceAdapter(market=market, ws_url=ws_url, rest_url=rest_url)
-    raise ValueError(f"no adapter for venue {name!r}")
+    return venue_spec(name).adapter(market=market, ws_url=ws_url, rest_url=rest_url)
 
 
 def validate_config(adapter: VenueAdapter, config: CaptureConfig) -> None:

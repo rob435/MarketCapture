@@ -89,6 +89,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from market_tape.config import ConfigError, Feed
 from market_tape.jsonfast import loads as fast_loads
+from market_tape.registry import CHAIN_SNAPSHOT_LANE, VenueSpec
 from market_tape.schema import TICKER_INT_FIELDS, kline_row, liquidation_row, ticker_row, trade_row, typed_book_row
 from market_tape.venues import Emit
 from market_tape.venues.binance_rest import (
@@ -759,3 +760,13 @@ class BinanceAdapter:
             ]
         except (TypeError, ValueError):
             return []
+
+
+SPEC = VenueSpec(
+    name="binance",
+    markets=("usdm",),
+    adapter=BinanceAdapter,
+    book_chain=CHAIN_SNAPSHOT_LANE,
+    tardis_exchange="binance-futures",
+    tardis_book_depth=DIFF_BOOK_LEVELS,
+)

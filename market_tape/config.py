@@ -8,8 +8,8 @@ gets the union of their feeds, and each venue topic is subscribed once.
 schema = 1
 
 [venue]
-name = "bybit"                 # bybit | binance
-market = "linear"              # bybit: linear ; binance: usdm
+name = "bybit"                 # a name in market_tape/registry.py::MODULES
+market = "linear"              # one of that venue's SPEC.markets
 
 [storage]
 root = "/var/lib/market-capture/bybit-linear"   # `record --root` overrides
@@ -54,7 +54,8 @@ universe = { kind = "listed", quote = "USDT", exclude_tiers = ["core"] }
 ```
 
 Feeds: `book:<levels>` (the venue says which level counts it offers; `book:1`
-is the top of book; Binance's `book:1000` is its diff stream re-based by REST
+is the top of book, `book:full`, a row's depth 0, every level the venue
+publishes; Binance's `book:1000` is its diff stream re-based by REST
 snapshots, `market_tape/venues/binance.py`), `trades`, `ticker` (last, mark, index, funding, open
 interest, best bid and ask, 24h turnover, price change, hour-ago and day-ago
 prices and the day's extremes, as the venue pushes them), `liquidations`,
@@ -120,13 +121,15 @@ and no budget. See `examples/`.
 from __future__ import annotations
 
 import difflib
+import re
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from market_tape.registry import VENUES, venue_spec
+
 CONFIG_SCHEMA = 1
-VENUES = ("bybit", "binance")
 FEED_NAMES = (
     "book",
     "trades",
@@ -359,8 +362,10 @@ def parse_feed(text: str) -> Feed:
         raise ConfigError(f"unknown feed {text!r}; feeds are {', '.join(FEED_NAMES)}")
     arg: str | None = raw_arg.strip() or None
     if name == "book":
-        if arg is None or not arg.isdigit() or int(arg) <= 0:
-            raise ConfigError(f"a book feed names its level count, like book:50, got {text!r}")
+        if arg == "full":
+            arg = "0"
+        if arg is None or not arg.isdigit():
+            raise ConfigError(f"a book feed names its level count, like book:50, or book:full, got {text!r}")
     elif name == "kline":
         if not arg:
             raise ConfigError(f"a kline feed names its interval, like kline:1m, got {text!r}")
@@ -385,9 +390,9 @@ def load_symbol_file(path: Path) -> tuple[str, ...]:
     return tuple(sorted(symbols))
 
 
-def validate_symbols(symbols: Iterable[str]) -> tuple[str, ...]:
+def validate_symbols(symbols: Iterable[str], pattern: str = r"[A-Z0-9]+") -> tuple[str, ...]:
     result = tuple(sorted({str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()}))
-    invalid = [symbol for symbol in result if not symbol.isalnum()]
+    invalid = [symbol for symbol in result if not re.fullmatch(pattern, symbol)]
     if invalid:
         raise ConfigError(f"invalid symbols: {invalid}")
     return result
@@ -412,7 +417,7 @@ def _quote(raw: Mapping[str, Any]) -> str | None:
     return str(quote).upper() if quote else None
 
 
-def _universe(raw: Mapping[str, Any], *, tier: str, base_dir: Path) -> Universe:
+def _universe(raw: Mapping[str, Any], *, tier: str, base_dir: Path, symbol_pattern: str) -> Universe:
     if not isinstance(raw, Mapping):
         raise ConfigError(f"tier {tier!r}: universe must be a table")
     _only_known(raw, "universe")
@@ -421,7 +426,7 @@ def _universe(raw: Mapping[str, Any], *, tier: str, base_dir: Path) -> Universe:
         raise ConfigError(f"tier {tier!r}: unknown universe kind {kind!r}; kinds are {', '.join(UNIVERSE_KINDS)}")
     exclude = tuple(str(name) for name in raw.get("exclude_tiers", ()))
     if kind == "symbols":
-        symbols = validate_symbols(raw.get("symbols", ()))
+        symbols = validate_symbols(raw.get("symbols", ()), symbol_pattern)
         if not symbols:
             raise ConfigError(f"tier {tier!r}: a symbols universe needs at least one symbol")
         return Universe(kind, symbols=symbols, exclude_tiers=exclude)
@@ -522,6 +527,8 @@ def parse_config(data: Mapping[str, Any], *, base_dir: Path, source_path: Path |
     market = str(venue_table.get("market") or "")
     if not market:
         raise ConfigError("venue.market is required")
+    if market not in venue_spec(name).markets:
+        raise ConfigError(f"{name} records {', '.join(venue_spec(name).markets)}, not market {market!r}")
     venue = VenueSettings(
         name=name,
         market=market,
@@ -590,7 +597,9 @@ def parse_config(data: Mapping[str, Any], *, base_dir: Path, source_path: Path |
         feeds = tuple(parse_feed(text) for text in feeds_raw)
         if len({feed.text for feed in feeds}) != len(feeds):
             raise ConfigError(f"tier {tier_name!r} repeats a feed")
-        universe = _universe(raw.get("universe") or {}, tier=tier_name, base_dir=base_dir)
+        universe = _universe(
+            raw.get("universe") or {}, tier=tier_name, base_dir=base_dir, symbol_pattern=venue_spec(name).symbol_pattern
+        )
         for excluded in universe.exclude_tiers:
             if excluded not in seen or excluded == tier_name:
                 raise ConfigError(f"tier {tier_name!r} excludes {excluded!r}, which is not an earlier tier")
