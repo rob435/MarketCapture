@@ -418,6 +418,8 @@ def test_the_recorder_records_okx_and_mends_a_broken_book(tmp_path: Path, monkey
             storage=StorageSettings(root=root, segment_max_mb=1.0, status_interval_seconds=0.3, min_free_disk_gb=0.01),
             tiers=(Tier("crypto", (Feed("book", "400"), Feed("trades"), Feed("ticker"), Feed("liquidations")), Universe("listed", quote="USDT")),),
             snapshot_cadence="hour",
+            # An hour that turned meanwhile would take the book again of itself, and be counted for the gap's.
+            reanchor_each_hour=False,
         )
         recorder = Recorder(config)
         monkeypatch.setattr(recorder, "_install_signals", lambda: None)
