@@ -10,10 +10,11 @@ have replaced.
 | `trades` | by trade id, then side, price, amount and `timestamp`; a trade without an id by those four, counted |
 | `liquidations` | by `timestamp`, side, price and amount, counted: two equal ones are two |
 | `derivative_ticker`, `book_ticker`, `quotes` | the values each venue `timestamp` ended on. A stamp one side lacks is counted apart from a stamp whose values differ |
-| `incremental_book_L2` | both books rebuilt, a run of snapshot rows replacing the book, and their best `levels` a side read every `grid_seconds` of venue time. The messages may differ (another update speed, another snapshot instant); the book they build may not |
+| `incremental_book_L2` | both books rebuilt, snapshot rows of one receipt replacing the book, and their best `levels` a side read every `grid_seconds` of venue time. The messages may differ (another snapshot instant); the book they build may not. Two update speeds do read differently at an instant between two updates |
 
-Numbers are compared as decimals, never as floats: `1.0500` is `1.05`, and a
-digit lost is a difference. `missing` is what Tardis has and we lack, `extra`
+Numbers are compared as decimals: `1.0500` is `1.05`, and a digit lost is a
+difference. Tardis reads each into a double, so a value of ours with more digits
+than one carries (OKX's open interest) is compared as the double it is nearest. `missing` is what Tardis has and we lack, `extra`
 the reverse, `differ` what both have and state differently; `missing_hours`
 counts the missing by UTC hour, which is where to look for a gap of ours.
 `lag_ms` is the median of `local_timestamp - timestamp` of each side, and
@@ -49,6 +50,8 @@ __all__ = ["FileParity", "ParityError", "TYPES", "compare", "compare_file"]
 TYPES = ("trades", "derivative_ticker", "liquidations", "incremental_book_L2", "book_ticker")
 STAMPED = ("derivative_ticker", "book_ticker", "quotes")
 US_PER_HOUR = 3_600_000_000
+#: Digits every decimal of which survives a double, which Tardis reads each number into.
+DOUBLE_DIGITS = 15
 #: Examples of each kind of difference a report names.
 EXAMPLES = 5
 
@@ -59,10 +62,13 @@ class ParityError(RuntimeError):
 
 @lru_cache(maxsize=1 << 16)
 def number(text: str) -> str:
-    """One spelling a decimal: no trailing zeros, no exponent, no sign on zero."""
+    """One spelling a decimal: no trailing zeros, no exponent, no sign on zero.
+    One with more digits than a double carries is the double's, as Tardis's own is."""
 
     if not text:
         return ""
+    if len(text) > DOUBLE_DIGITS and sum(map(str.isdigit, text.lstrip("-0."))) > DOUBLE_DIGITS:
+        text = repr(float(text))
     if "e" in text or "E" in text:
         text = format(Decimal(text), "f")
     if "." in text:
@@ -258,7 +264,8 @@ class _BookFile:
         self.lags: list[int] = []
         self.bids: dict[str, str] = {}
         self.asks: dict[str, str] = {}
-        self._in_snapshot = False
+        #: The receipt of the snapshot being read; None outside one.
+        self._snapshot: str | None = None
         self._next = next(self.rows, None)
         if self._next is not None:
             self.first_us = int(self._next[2])
@@ -278,11 +285,11 @@ class _BookFile:
                 last = (cells[2], cells[3])
                 self.lags.append(int(cells[3]) - int(cells[2]))
             snapshot = cells[4] == "true"
-            if snapshot and not self._in_snapshot:
+            if snapshot and cells[3] != self._snapshot:
                 self.bids.clear()
                 self.asks.clear()
                 self.based = True
-            self._in_snapshot = snapshot
+            self._snapshot = cells[3] if snapshot else None
             side = self.bids if cells[5] == "bid" else self.asks
             price, amount = number(cells[6]), number(cells[7])
             if amount == "0":

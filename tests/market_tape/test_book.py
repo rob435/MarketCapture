@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from market_tape.book import Book
+from market_tape.book import RECENT_DELTAS, Book
 from market_tape.schema import BookRow, book_row, parse_row
 
 
@@ -214,7 +214,7 @@ def test_binance_snapshot_on_a_good_book_re_bases_and_replays_the_recent_diffs()
 def test_binance_snapshot_too_stale_for_the_recent_diffs_keeps_the_book_the_chain_built() -> None:
     book = Book()
     book.apply(_binance_snapshot(101, [["50", "1"]]))  # inside the first diff, 101..103
-    for row in _binance_chain(100, 1_300):  # more than the ring keeps
+    for row in _binance_chain(100, RECENT_DELTAS + 100):  # more than the ring keeps
         assert book.apply(row)
     built = book.levels(1000)
     last = book.last_update_id

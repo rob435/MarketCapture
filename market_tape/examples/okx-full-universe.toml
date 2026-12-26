@@ -1,0 +1,28 @@
+# Everything here that Tardis records of OKX's crypto swaps in USDT: 288 names
+# on 2026-12-26. Sizes are contracts; the instrument table beside the rows says
+# what one holds. Measure a day before sizing the disk: no volume here is known.
+schema = 1
+
+[venue]
+name = "okx"
+market = "swap"
+
+[storage]
+root = "/data/market-tape/okx-swap"
+segment_max_mb = 256
+retention_days = 30
+max_disk_gb = 500
+min_free_disk_gb = 50
+
+[connection]
+# OKX advises under 30 book channels a connection, and allows 480 subscribe
+# requests an hour on one: a hundred topics re-anchor well inside that.
+topics_per_connection = 100
+
+[snapshots]
+cadence = "hour"               # the table's volume is what a live turnover universe ranks by
+
+[[tier]]
+name = "crypto"
+feeds = ["book:400", "book:1", "trades", "ticker", "liquidations"]
+universe = { kind = "listed", quote = "USDT" }

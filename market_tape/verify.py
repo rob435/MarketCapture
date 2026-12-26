@@ -20,13 +20,18 @@ storage box through `rclone:` (`market_tape.load.open_source`).
 | `order` (`--rows`) | a row's receive stamp is behind the row before it in its segment, which the writer never writes |
 | `no_coverage` | an hour without a coverage record: the recorder's account of the hour is absent, so `coverage` reads it from the rows alone |
 | `unreadable` | the file could not be read or decompressed at all |
+| `blocks` (`--rows`) | a raw journal file with a block that fails its checksum, a hole in its sequence nothing states, or another count of frames than its receipt's |
+| `raw_lost` (`--rows`) | the raw journal states frames it could not keep: a loss it accounts for |
+
+The hour's raw journal (`market_tape.raw`) is audited with it wherever the
+source holds one, its files as `_raw/<file>`; `--symbols` leaves it out.
 
 Without `--rows` only the stored bytes are hashed, at disk speed; `--rows`
-also decompresses every JSON segment and walks its lines (a block file states
-its own CRCs: `index --verify`). An hour the source does not hold is reported
+also decompresses every JSON segment and walks its lines, and every raw journal
+file and walks its blocks (a block file states its own CRCs: `index --verify`). An hour the source does not hold is reported
 as `absent` and is not a finding: `coverage` is what says which hours should
-exist. `unreceipted` and `no_coverage` are warnings: printed, and a failure
-only with `--strict`. The exit status is 0 when nothing failed, 1 otherwise, 2
+exist. `unreceipted`, `no_coverage` and `raw_lost` are warnings: printed, and a
+failure only with `--strict`. The exit status is 0 when nothing failed, 1 otherwise, 2
 for a source or argument that cannot be read.
 """
 
@@ -37,16 +42,17 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
 
-from market_tape.load import BLOCK_SUFFIX, COVERAGE_PREFIX, META, Member, Source, SourceError
+from market_tape import raw as journal
+from market_tape.load import BLOCK_SUFFIX, COVERAGE_PREFIX, META, Member, Source, SourceError, member_stream
 
 __all__ = ["FINDINGS", "HourAudit", "audit_hour", "audit_hours", "main"]
 
-FINDINGS = ("digest", "missing", "unreceipted", "rows", "order", "no_coverage", "unreadable")
+FINDINGS = ("digest", "missing", "unreceipted", "rows", "order", "no_coverage", "unreadable", "blocks", "raw_lost")
 #: Findings a healthy tape can show (the open hour's files, an hour written
 #: before coverage records): printed, and a failure only under `strict`.
-WARNINGS = frozenset({"unreceipted", "no_coverage"})
+WARNINGS = frozenset({"unreceipted", "no_coverage", "raw_lost"})
 #: Receipts that describe a file the hour holds; a `*_deleted` row describes one it no longer does.
-HELD_RECEIPTS = ("segment_compressed", "snapshot_compressed", "coverage_compressed", "segment_blocks")
+HELD_RECEIPTS = ("segment_compressed", "snapshot_compressed", "coverage_compressed", "segment_blocks", "raw_compressed")
 READ_BYTES = 1 << 20
 
 
@@ -136,9 +142,67 @@ def _walk_rows(member: Member, receipt: Mapping[str, Any]) -> tuple[int, list[tu
     return count, found
 
 
+def _walk_blocks(member: Member, receipt: Mapping[str, Any]) -> tuple[int, list[tuple[str, str]]]:
+    """A raw journal file's blocks against its receipt: the frames in it, and what is wrong."""
+
+    found: list[tuple[str, str]] = []
+    count = lost = 0
+    last: int | None = None
+    with member_stream(member) as stream:
+        for block in journal.iter_blocks(stream.read):
+            if isinstance(block, journal.Damage):
+                found.append(("blocks", f"{block.why} at byte {block.offset}, {block.length} bytes"))
+                last = None
+                continue
+            if block.flags & journal.ABOUT_BLOCK:
+                continue
+            count += block.records
+            stated = 1
+            if block.flags & journal.LOST_BLOCK:
+                loss = json.loads(block.payload[journal.EVENT.size :])
+                stated = loss["blocks"]
+                lost += loss["records"]
+            if last is not None and block.sequence != last + stated:
+                found.append(("blocks", f"block {block.sequence} follows block {last}"))
+            last = block.sequence
+    if lost:
+        found.append(("raw_lost", f"{lost} frames the disk was too far behind to keep"))
+    states = receipt.get("records")
+    if states is not None and int(states) != count:
+        found.append(("blocks", f"{count} frames, the receipt states {int(states)}"))
+    return count, found
+
+
+def _audit_journal(source: Source, hour: str, audit: HourAudit, rows: bool) -> bool:
+    """The hour's raw journal into `audit`; whether the source holds or receipts any of it."""
+
+    members = [member for member in source.raw_members(hour) if member.path.endswith(".zst")]
+    receipts = source.raw_manifest(hour)
+    for member in members:
+        audit.files += 1
+        receipt = receipts.get(member.path)
+        try:
+            digest, size = _digest(member)
+            audit.bytes += size
+            if receipt is None:
+                audit.findings.append(("unreceipted", member.path, f"{size} bytes"))
+            elif receipt.get("sha256") and receipt["sha256"] != digest:
+                audit.findings.append(("digest", member.path, f"sha256 {digest}, the receipt states {receipt['sha256']}"))
+            if rows:
+                _, found = _walk_blocks(member, receipt or {})
+                audit.findings.extend((name, member.path, detail) for name, detail in found)
+        except (OSError, SourceError, journal.JournalError) as exc:
+            audit.findings.append(("unreadable", member.path, str(exc)[:200]))
+    for path in sorted(set(receipts) - {member.path for member in members} - {"MANIFEST.json"}):
+        audit.findings.append(("missing", path, "receipted, and the source does not hold it"))
+    return bool(members or receipts)
+
+
 def audit_hour(source: Source, hour: str, *, rows: bool = False, symbols: Iterable[str] | None = None) -> HourAudit:
-    """One hour's files against their receipts. `symbols` narrows the audit to
-    those symbols' segments; the hour's `_meta` files are audited either way."""
+    """One hour's files against their receipts, its raw journal's among them.
+    `symbols` narrows the audit to those symbols' segments; the hour's `_meta`
+    files are audited either way. An hour whose tape has shipped and gone may
+    hold its journal alone."""
 
     wanted = {symbol.upper() for symbol in symbols} if symbols else None
     audit = HourAudit(hour)
@@ -152,8 +216,9 @@ def audit_hour(source: Source, hour: str, *, rows: bool = False, symbols: Iterab
         for path, receipt in source.hour_manifest(hour).items()
         if receipt.get("kind") in HELD_RECEIPTS or "kind" not in receipt
     }
+    journalled = wanted is None and _audit_journal(source, hour, audit, rows)
     if not members and not receipts:
-        audit.present = False
+        audit.present = journalled
         return audit
     seen: set[str] = set()
     coverage = False

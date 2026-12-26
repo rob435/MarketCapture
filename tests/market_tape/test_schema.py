@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
+from market_tape.blocks import BlockReader, BlockWriter
 from market_tape.schema import (
+    SCHEMA_VERSION,
     BookRow,
     KlineRow,
     LiquidationRow,
@@ -12,12 +17,17 @@ from market_tape.schema import (
     TickerRow,
     TradeRow,
     book_row,
+    iso_ms,
+    kept_number,
     kline_row,
     liquidation_row,
     parse_row,
+    table_number,
     ticker_row,
     trade_row,
 )
+
+BLOCK_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "blocks"
 
 
 def test_a_trade_round_trips_and_refuses_an_unknown_side() -> None:
@@ -319,3 +329,101 @@ def test_both_host_clocks_and_the_trade_send_stamp_round_trip_and_read_as_zero_o
         ),
     )
     assert isinstance(kline, KlineRow) and kline.local_receive_mono_ns == 8
+
+
+#: Longer than a double holds, with trailing zeros a double drops.
+LONG_PRICE, LONG_SIZE = "0.12345678901234567890", "12345678901234567.500"
+
+
+def _numbered(price: object, size: object) -> list[dict]:
+    """A trade, a ticker and a liquidation holding the same two numbers."""
+
+    clocks = {"venue": "bybit", "symbol": "AGIUSDT", "local_receive_ts_ns": 2_000, "exchange_system_ts_ns": 1_000}
+    return [
+        trade_row(**clocks, exchange_ts_ns=1_000, trade_id="one", price=price, qty=size, side="Buy"),
+        ticker_row(
+            **clocks,
+            message_type="delta",
+            values={"mark_price": price, "open_interest": size, "next_funding_time_ms": 1_800_003_600_000},
+        ),
+        liquidation_row(**clocks, exchange_ts_ns=1_000, position_side="Sell", qty=size, bankruptcy_price=price),
+    ]
+
+
+def _held(rows: list[dict]) -> list[tuple[object, object]]:
+    trade, ticker, liquidation = rows
+    values = ticker["values"]
+    return [
+        (trade["price"], trade["qty"]),
+        (values["mark_price"], values["open_interest"]),
+        (liquidation["bankruptcy_price"], liquidation["qty"]),
+    ]
+
+
+def test_the_venues_decimal_text_is_kept_and_typed_as_a_float() -> None:
+    assert SCHEMA_VERSION == 3
+    rows = json.loads(json.dumps(_numbered(LONG_PRICE, LONG_SIZE)))
+    assert _held(rows) == [(LONG_PRICE, LONG_SIZE)] * 3
+
+    trade, ticker, liquidation = map(parse_row, rows)
+    assert isinstance(trade, TradeRow) and isinstance(ticker, TickerRow) and isinstance(liquidation, LiquidationRow)
+    price, size = float(LONG_PRICE), float(LONG_SIZE)
+    assert (trade.price, trade.qty) == (price, size)
+    assert ticker.values == {"mark_price": price, "open_interest": size, "next_funding_time_ms": 1_800_003_600_000}
+    assert (liquidation.bankruptcy_price, liquidation.qty) == (price, size)
+
+
+def test_a_row_of_an_older_schema_reads_as_the_new_one_does() -> None:
+    """Schema 1 and 2 held numbers where schema 3 holds text."""
+
+    older, newer = _numbered(0.0011, 100.0), _numbered("0.0011", "100.0")
+    assert _held(older) == [(0.0011, 100.0)] * 3
+    assert [parse_row(row) for row in older] == [parse_row(row) for row in newer]
+
+
+@pytest.mark.parametrize("value", ["", "x", None, "nan", "inf", float("nan"), float("-inf")])
+def test_a_value_that_is_no_finite_number_is_never_kept(value: object) -> None:
+    with pytest.raises(SchemaError, match="price"):
+        kept_number(value, "price")
+    with pytest.raises(SchemaError, match="price"):
+        table_number(value, "price")
+    with pytest.raises(SchemaError, match="price"):
+        _numbered(value, "1")
+
+
+def test_a_tables_text_becomes_the_number_a_json_answer_states() -> None:
+    assert [json.dumps(table_number(text, "tick")) for text in ("0.10", "5.000", "1e-3", "100")] == ["0.1", "5", "0.001", "100"]
+
+
+def test_a_time_in_milliseconds_is_written_as_iso_text() -> None:
+    assert [iso_ms(ms) for ms in (0, 1_800_000_000_007)] == ["1970-01-01T00:00:00.000Z", "2027-01-15T08:00:00.007Z"]
+
+
+@pytest.mark.parametrize("codec", ["none", "zstd"])
+def test_a_block_file_gives_back_each_number_as_the_row_held_it(tmp_path: Path, codec: str) -> None:
+    """Text comes back digit for digit and a number as a number, side by side in one block."""
+
+    rows = _numbered(LONG_PRICE, LONG_SIZE) + _numbered(0.0011, 100.0) + _numbered("1e-7", "0")
+    path = tmp_path / "segment-000000.lmtb"
+    writer = BlockWriter(path, venue="bybit", symbol="AGIUSDT", codec=codec)
+    for row in rows:
+        writer.append(row)
+    writer.close()
+    with BlockReader(path) as reader:
+        assert reader.header["schema"] == SCHEMA_VERSION
+        read = [row for _, row in reader.rows()]
+        assert json.dumps(read) == json.dumps(rows)
+        assert [row for _, row in reader.rows(typed=True)] == [parse_row(row) for row in rows]
+
+
+def test_a_block_file_written_before_the_text_was_kept_still_reads() -> None:
+    kinds = set()
+    for path in sorted(BLOCK_FIXTURES.rglob("*.lmtb")):
+        assert path.read_bytes()[8] == 1, "the fixture is a file of the first version"
+        with BlockReader(path) as reader:
+            for _, row in reader.rows():
+                kinds.add(row["kind"])
+                if row["kind"] == "public_trade":
+                    assert isinstance(row["price"], float) and isinstance(row["qty"], float)
+                parse_row(row)
+    assert {"public_trade", "ticker"} <= kinds

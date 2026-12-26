@@ -88,12 +88,12 @@ def diff(symbol: str, first: int, last: int, previous: int, bids: Any = (), asks
 def test_the_full_book_is_the_diff_stream_on_the_public_path() -> None:
     adapter = BinanceAdapter()
     topics = adapter.topics("BTCUSDT", feeds("book:1000", "book:20", "book:1"))
-    assert topics == ["btcusdt@depth@100ms", "btcusdt@depth20@100ms", "btcusdt@bookTicker"]
-    assert adapter.connection_group("btcusdt@depth@100ms") == "public"
-    assert adapter.connection_url(topics) == "wss://fstream.binance.com/stream"
+    assert topics == ["btcusdt@depth@0ms", "btcusdt@depth20@100ms", "btcusdt@bookTicker"]
+    assert adapter.connection_group("btcusdt@depth@0ms") == "public"
+    assert adapter.connection_url(topics) == "wss://fstream.binance.com/public/stream"
     # Re-based from REST, not by a subscribe: never anchored, but accounted.
     assert adapter.anchored_topics(topics) == []
-    assert adapter.rest_based_topics(topics) == ["btcusdt@depth@100ms"]
+    assert adapter.rest_based_topics(topics) == ["btcusdt@depth@0ms"]
 
 
 def test_a_diff_is_one_delta_row_flagged_where_its_chain_starts_or_breaks() -> None:
@@ -147,7 +147,7 @@ def test_a_resubscribe_restarts_the_chain_even_when_pu_happens_to_meet_it() -> N
     adapter.normalize(diff("ETHUSDT", 1, 5, 0), RECEIVED)
     adapter.depth_snapshots.wanted.clear()
     # Only the diff topics' chains reset; another stream's name changes nothing.
-    adapter.chain_reset(["btcusdt@depth@100ms", "ethusdt@bookTicker", "!forceOrder@arr"])
+    adapter.chain_reset(["btcusdt@depth@0ms", "ethusdt@bookTicker", "!forceOrder@arr"])
     assert adapter.normalize(diff("BTCUSDT", 6, 9, 5), RECEIVED)[0]["sequence_gap"] is True
     assert adapter.normalize(diff("ETHUSDT", 6, 9, 5), RECEIVED)[0]["sequence_gap"] is False
     assert list(adapter.depth_snapshots.wanted) == ["BTCUSDT"]
@@ -445,6 +445,27 @@ def test_a_snapshot_older_than_its_chain_is_not_emitted_and_is_fetched_again() -
     assert [row["update_id"] for row in venue.emitted] == [520]
 
 
+def test_a_snapshot_the_chains_first_diff_goes_on_from_is_emitted() -> None:
+    """The venue's live streams can go on from the REST book's id (`pu` is its
+    `lastUpdateId`) rather than span it, as Tardis's own client found; such a
+    snapshot bases the book as well as one that is spanned."""
+
+    adapter = BinanceAdapter()
+    adapter.normalize(diff("BTCUSDT", 208, 210, 205), RECEIVED)
+    lane = adapter.depth_snapshots
+    lane.use(["BTCUSDT"])
+    answers = iter([204, 205])
+    lane.fetch = lambda base, symbol: ({"lastUpdateId": next(answers), "E": 1, "T": 1, "bids": [], "asks": []}, 1)
+    clock = [0.0]
+    lane.monotonic = lambda: clock[0]
+    got: list[int] = []
+    lane.step(lambda row: got.append(row["update_id"]))
+    assert got == [] and lane.stale == 1
+    clock[0] += 60.0
+    lane.step(lambda row: got.append(row["update_id"]))
+    assert got == [205] and not lane.wanted
+
+
 def test_a_snapshot_the_writer_dropped_is_asked_for_again() -> None:
     venue = Harness()
     venue.accept = False
@@ -539,7 +560,7 @@ def test_a_diff_book_gap_is_accounted_but_never_re_subscribed(tmp_path: Path) ->
     assert recorder.resync_pending == [] and not recorder.resync_now.is_set()
     record = recorder.coverage.close(now + 1)
     assert [(entry["topic"], entry["depth"], entry["to_ns"]) for entry in record["book_gaps"]] == [
-        ("btcusdt@depth@100ms", 1000, None)
+        ("btcusdt@depth@0ms", 1000, None)
     ]
     snapshot = adapter.depth_snapshots.snapshot_row("BTCUSDT", {"lastUpdateId": 103, "bids": [], "asks": []}, now + 5)
     recorder._note_books([snapshot], now + 5)
@@ -568,13 +589,13 @@ def test_a_shard_resets_the_diff_chains_in_tape_order_before_it_subscribes(tmp_p
     shard.connected = True
     adapter.normalize(diff("BTCUSDT", 1, 5, 0), RECEIVED)
 
-    shard.update(["btcusdt@bookTicker", "btcusdt@depth@100ms", "ethusdt@bookTicker"])
+    shard.update(["btcusdt@bookTicker", "btcusdt@depth@0ms", "ethusdt@bookTicker"])
     item = recorder.frames.get_nowait()
-    assert item[0] == CHAIN_RESET and item[1] == ["btcusdt@depth@100ms"]
+    assert item[0] == CHAIN_RESET and item[1] == ["btcusdt@depth@0ms"]
     assert recorder.frames.empty()
-    assert [json.loads(text)["params"] for text in link.sent] == [["btcusdt@depth@100ms", "ethusdt@bookTicker"]]
+    assert [json.loads(text)["params"] for text in link.sent] == [["btcusdt@depth@0ms", "ethusdt@bookTicker"]]
     # A shard that adds no diff book queues nothing.
-    shard.update(["btcusdt@bookTicker", "btcusdt@depth@100ms", "ethusdt@bookTicker", "solusdt@bookTicker"])
+    shard.update(["btcusdt@bookTicker", "btcusdt@depth@0ms", "ethusdt@bookTicker", "solusdt@bookTicker"])
     assert recorder.frames.empty()
 
     # The writer hands it to the adapter, and writes nothing for it.
@@ -682,7 +703,7 @@ class DiffVenue:
                     continue
                 now_ms = time.time_ns() // 1_000_000
                 text = json.dumps(
-                    {"stream": f"{symbol.lower()}@depth@100ms", "data": {"e": "depthUpdate", "E": now_ms, "T": now_ms - 1, "s": symbol, **event}}
+                    {"stream": f"{symbol.lower()}@depth@0ms", "data": {"e": "depthUpdate", "E": now_ms, "T": now_ms - 1, "s": symbol, **event}}
                 )
                 for outbox in self.outboxes.get(symbol, []):
                     outbox.put(text)
@@ -733,7 +754,7 @@ class DiffVenue:
                     with self.lock:
                         for stream in params:
                             pair, _, kind = stream.partition("@")
-                            if path != "/stream" or kind != "depth@100ms":
+                            if path != "/public/stream" or kind != "depth@0ms":
                                 continue
                             symbol = pair.upper()
                             boxes = self.outboxes.setdefault(symbol, [])
@@ -900,7 +921,7 @@ def test_the_recorder_records_the_full_book_and_heals_a_lost_diff_with_a_snapsho
     # closed at the snapshot row, against the diff stream's topic.
     gaps = [gap for coverage in iter_coverage(source, hours) for gap in coverage["book_gaps"]]
     btc = sorted((gap for gap in gaps if gap["symbol"] == "BTCUSDT"), key=lambda gap: gap["from_ns"])
-    assert [(gap["topic"], gap["depth"]) for gap in btc] == [("btcusdt@depth@100ms", 1000)] * 2
+    assert [(gap["topic"], gap["depth"]) for gap in btc] == [("btcusdt@depth@0ms", 1000)] * 2
     assert all(gap["to_ns"] is not None and gap["to_ns"] > gap["from_ns"] for gap in btc)
     btc_rows = list(iter_rows(source, hours, symbols=["BTCUSDT"], kinds=["orderbook_snapshot", "orderbook_delta"], typed=False))
     flagged = [row["local_receive_ts_ns"] for row in btc_rows if row["sequence_gap"]]
@@ -915,5 +936,5 @@ def test_the_recorder_records_the_full_book_and_heals_a_lost_diff_with_a_snapsho
     for cell in ledger.cells:
         assert cell.records > 0
         book_gaps = [reason for reason in cell.reasons if reason.code == "book_gap"]
-        assert [reason.detail for reason in book_gaps] == [f"{cell.symbol.lower()}@depth@100ms"] * (2 if cell.symbol == "BTCUSDT" else 1)
+        assert [reason.detail for reason in book_gaps] == [f"{cell.symbol.lower()}@depth@0ms"] * (2 if cell.symbol == "BTCUSDT" else 1)
         assert set(cell.reason_codes) <= {"recorder_down", "tier_membership_partial", "shard_disconnected", "book_gap"}

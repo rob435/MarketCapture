@@ -1198,3 +1198,104 @@ def test_a_compression_the_disk_refuses_mid_stream_ends_instead_of_waiting_on_zs
     assert not worker.is_alive(), "the compression waited on a zstd blocked writing to it"
     assert isinstance(raised[0], OSError)
     assert not source.with_suffix(".jsonl.zst.tmp").exists()
+
+
+def _aged(path: Path, size: int, hours_ago: float, now: float) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * size)
+    os.utime(path, (now - hours_ago * 3_600, now - hours_ago * 3_600))
+    return path
+
+
+def test_the_raw_journal_goes_before_any_tape_and_keeps_its_own_window_and_size(tmp_path: Path) -> None:
+    now = (HOUR_10 + HOUR) / 1e9 + 3_600  # an hour past the end of hour 10
+    tape = [_aged(tmp_path / f"2026-09-01/{h:02d}/AUSDT/segment-000000.jsonl.zst", 100, 12 - h, now) for h in (2, 10)]
+    names = {h: f"_raw/2026-09-01/{h:02d}/frames-1-001-{h:06d}.lmrj.zst" for h in (2, 4, 6, 8, 10)}
+    raw = {h: _aged(tmp_path / names[h], 100, 12 - h, now) for h in names}
+    # Closed and not compressed is a file like any other; the one being written and a run's account are not.
+    closed = _aged(tmp_path / "_raw/2026-09-01/09/frames-1-001-000099.lmrj", 100, 2, now)
+    kept = [
+        _aged(tmp_path / "_raw/2026-09-01/01/frames-1-001-000100.lmrj.partial", 100, 50, now),
+        _aged(tmp_path / "_raw/running-1.json", 100, 50, now),
+        _aged(tmp_path / ".rebuild/2026-09-01T02/2026-09-01/02/AUSDT/segment-000000.jsonl.zst", 100, 50, now),
+    ]
+
+    def prune(**limits: Any) -> list[str]:
+        settings = {"retention_days": 30, "max_bytes": 10**12, "min_free_bytes": 1, "journal_keep_hours": None, **limits}
+        return [str(path) for path in Retention(tmp_path, Manifest(tmp_path), **settings).prune(now)]
+
+    assert prune() == []
+    # By its hour, not by when it was compressed: hour 2 ended nine hours ago.
+    assert prune(journal_keep_hours=8.5) == [names[2]]
+    assert prune(journal_max_bytes=400) == [names[4]]
+    # Seven files of 100 bytes are left: room for the tape's two is made of the journal alone, oldest first.
+    assert prune(max_bytes=450) == [names[6], names[8]]
+    assert prune(max_bytes=150) == [str(closed.relative_to(tmp_path)), names[10], str(tape[0].relative_to(tmp_path))]
+    assert tape[1].exists() and all(path.exists() for path in kept) and not any(path.exists() for path in raw.values())
+    rows = [json.loads(line) for line in (tmp_path / "manifest.jsonl").read_text().splitlines()]
+    assert [row["kind"] for row in rows] == ["raw_deleted"] * 6 + ["segment_deleted"]
+    assert [row["reason"] for row in rows[:3]] == ["age", "disk_limit", "disk_limit"]
+
+
+def test_an_hour_killed_with_its_segments_open_is_marked_when_the_journal_holds_it(tmp_path: Path) -> None:
+    for hour, journalled in (("09", True), ("10", False)):
+        partial = tmp_path / "2026-09-01" / hour / "AGIUSDT" / "segment-000000.jsonl.partial"
+        partial.parent.mkdir(parents=True)
+        partial.write_bytes(json.dumps(trade(HOUR_10)).encode() + b"\n" + b'{"torn')
+        if journalled:
+            (tmp_path / "_raw" / "2026-09-01" / hour).mkdir(parents=True)
+    compressor = Compressor(tmp_path, Manifest(tmp_path))
+    compressor.start()
+    compressor.close()
+    assert compressor.compressed == 2
+    # An hour with nothing to be rebuilt from waits for nobody.
+    assert storage.repair_marks(tmp_path) == [("2026-09-01", "09")]
+    mark = storage.read_repair_mark(tmp_path / "2026-09-01/09/_meta" / storage.REPAIR_MARK)
+    assert mark is not None and mark["why"] == ["the recorder was killed with the hour's segments open"]
+    storage.mark_repair(tmp_path, "2026-09-01", "09", "another reason", recorder={"pid": 1})
+    mark = storage.read_repair_mark(tmp_path / "2026-09-01/09/_meta" / storage.REPAIR_MARK)
+    assert mark is not None and len(mark["why"]) == 2 and mark["recorders"] == [{"pid": 1}]
+
+
+def test_the_short_way_onto_a_segment_writes_what_the_long_one_does(tmp_path: Path) -> None:
+    """`append` takes most rows past the checks `_append` makes one by one; a
+    stream that meets every one of those checks gives the same files either way."""
+
+    stamps = [HOUR_10 + n * 7 for n in range(40)]
+    stamps[10], stamps[20] = stamps[8], HOUR_10 + 3  # behind the row before them
+    stamps[30:] = [HOUR_10 + HOUR + n for n in range(10)]  # the hour turns
+    stamps[35] = HOUR_10 + HOUR - 1  # and is looked back across
+    rows = [{**trade(ns, "agiusdt" if n % 9 == 0 else "AGIUSDT"), "local_receive_mono_ns": n + 1, "n": "x" * n}
+            for n, ns in enumerate(stamps)]
+    rows[5]["local_receive_ts_ns"] = float(stamps[5])
+    found = []
+    for name in ("append", "_append"):
+        writer = SegmentWriter(tmp_path / name, max_bytes=1_500, fsync_every=7)
+        closed = [segment for row in rows for segment in getattr(writer, name)(row)] + writer.close()
+        found.append(
+            [(str(s.path.relative_to(writer.root)), s.records, s.first_receive_ns, s.last_receive_ns, s.path.read_bytes()) for s in closed]
+        )
+    assert found[0] == found[1] and len(found[0]) > 4 and sum(segment[1] for segment in found[0]) == 40
+
+
+def test_a_segment_whose_rename_is_refused_takes_no_row_until_it_has_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = SegmentWriter(tmp_path, max_bytes=300, fsync_every=100)
+    rows = [trade(HOUR_10 + n) for n in range(8)]
+    replace = os.replace
+
+    def refuse(*_args: Any) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    closed = []
+    for n, row in enumerate(rows):
+        try:
+            with monkeypatch.context() as patched:
+                patched.setattr(storage.os, "replace", refuse if n == 3 else replace)
+                closed += writer.append(row)
+        except OSError:
+            assert n == 3, "only the row that rolled the segment met the refused rename"
+    closed += writer.close()
+    kept = [json.loads(line)["local_receive_ts_ns"] - HOUR_10 for segment in closed for line in segment.path.read_text().splitlines()]
+    assert kept == [0, 1, 2, 4, 5, 6, 7] and not list(tmp_path.rglob("*.partial"))

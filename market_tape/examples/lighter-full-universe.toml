@@ -1,0 +1,35 @@
+# Every crypto perpetual Lighter lists (115 on 2026-12-26; its stocks,
+# commodities and currencies are left out), with everything recorded of it.
+#
+# The venue counts per IP, over every recorder and link on it: 1,000
+# subscriptions, and 200 messages a minute from this end. Four channels a
+# symbol are 460 of the one and as many messages to ask for them, and the hour's
+# re-anchor is two more a book. Past either limit the venue refuses, which
+# `status.json` `lanes_status.subscriptions` counts. Drop `book:1` before
+# anything else: the whole book holds it.
+schema = 1
+
+[venue]
+name = "lighter"
+market = "perp"
+
+[storage]
+root = "/data/market-tape/lighter-perp"
+segment_max_mb = 256
+retention_days = 30
+max_disk_gb = 500
+min_free_disk_gb = 50
+# One write buffer a symbol, each to hold the longest row: a whole book, about
+# 40 bytes a level.
+segment_buffer_kb = 1024
+
+[connection]
+topics_per_connection = 500
+
+[snapshots]
+cadence = "hour"
+
+[[tier]]
+name = "everything"
+feeds = ["book:full", "book:1", "trades", "liquidations", "ticker", "funding"]
+universe = { kind = "listed", quote = "USDT" }

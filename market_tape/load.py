@@ -24,10 +24,16 @@ same filters apply line by line and the read stops at the window's end.
 `market_tape.blocks` needs numpy and is imported only when a block file is
 met, so a host without it still reads and records JSON tape.
 
+Every source also gives an hour's raw journal (`market_tape.raw`) where it
+holds one: a recorder root under `_raw/<day>/<HH>/`, an archive directory or a
+remote in `<day>T<HH>Z.raw.tar` beside the hour's tar. Its files are no member
+of the hour, so no read of rows meets them.
+
 Every row names its own venue. A source names one too, `source.venue`: the
 venue a block file cut from it carries in its header and a caller picks its
 defaults by. It comes from the recorder's `status.json`, the source's own name
-(`bybit-linear`, `binance-usdm`), a block file's header or the caller; a
+(`bybit-linear`, `binance-usdm`), a block file's header, a raw journal's or the
+caller; a
 source that says none of those is refused rather than guessed.
 
 Decompression runs through the `zstd` command line tool; there is no zstd
@@ -36,9 +42,11 @@ Python module on the recording host.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import heapq
+import io
 import json
 import logging
 import os
@@ -53,6 +61,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Generator, IO, Iterable, Iterator, Mapping, Protocol, Sequence, cast
 
+from market_tape.raw import DIRECTORY as RAW
+from market_tape.raw import SUFFIX as RAW_SUFFIX
+from market_tape.raw import parse_name as parse_raw_name
 from market_tape.schema import COVERAGE_RECORD, Row, SchemaError, SNAPSHOT_KINDS, parse_row
 from market_tape.storage import read_receipts
 
@@ -79,6 +90,8 @@ DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 HOUR_RE = re.compile(r"^\d{2}$")
 HOUR_KEY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2})$")
 ARCHIVE_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2})Z\.tar$")
+#: An hour's raw journal, packed beside the hour's archive (`market_tape.pack`).
+RAW_ARCHIVE_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2})Z\.raw\.tar$")
 YEAR_RE = re.compile(r"^\d{4}$")
 #: A block file's suffix; `market_tape.blocks` owns the format and takes the name from here.
 BLOCK_SUFFIX = ".lmtb"
@@ -261,6 +274,19 @@ class FileMember:
         return self.file_path.open("rb")
 
 
+@dataclass(frozen=True)
+class RawFileMember(FileMember):
+    """A journal file on the host that writes it, whose symbol is `RAW`: closed or
+    compressed since it was listed, it is read under the name it has now."""
+
+    def binary(self) -> IO[bytes]:
+        stem = self.path.rsplit("/", 1)[-1].partition(RAW_SUFFIX)[0]
+        for state in (".zst", "", ".partial", ".zst"):
+            with contextlib.suppress(FileNotFoundError):
+                return self.file_path.with_name(f"{stem}{RAW_SUFFIX}{state}").open("rb")
+        raise FileNotFoundError(str(self.file_path))
+
+
 class _TarBinary:
     """One tar entry as a seekable binary file; closing it closes the archive it came from."""
 
@@ -309,6 +335,51 @@ class TarMember:
         return cast(IO[bytes], _TarBinary(source, handle, f"{self.archive}:{self.name}"))
 
 
+@contextlib.contextmanager
+def member_stream(member: Member) -> Iterator[IO[bytes]]:
+    """A member's decompressed bytes as one stream. Bytes that do not decompress
+    end the stream early, and leaving a stream read to that end is a `SourceError`."""
+
+    stored = member.binary()
+    if not str(getattr(stored, "name", member.path)).endswith(".zst"):
+        with contextlib.closing(stored):
+            yield stored
+        return
+    # A file of its own zstd reads itself; a tar's entry is fed to it.
+    own = isinstance(stored, io.BufferedReader)
+    process = subprocess.Popen(
+        ["zstd", "-dcq"], stdin=stored if own else subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    failure: list[BaseException] = []
+    feeder: threading.Thread | None = None
+    if own:
+        stored.close()
+    else:
+        feeder = threading.Thread(target=_feed, args=(process, stored, failure), daemon=True)
+        feeder.start()
+    stdout, stderr = process.stdout, process.stderr
+    assert stdout is not None and stderr is not None
+    try:
+        yield stdout
+        if not stdout.read(1):  # else its reader stopped early, and zstd's complaint is of that
+            returncode = process.wait()
+            if feeder is not None:
+                feeder.join(timeout=5)
+            if failure:
+                raise SourceError(f"reading {member.path} failed: {failure[0]}") from failure[0]
+            if returncode != 0:
+                said = (stderr.read() or b"").decode(errors="replace").strip()
+                raise SourceError(f"zstd exit {returncode} on {member.path}: {said}")
+    finally:
+        if process.poll() is None:
+            process.kill()
+        stdout.close()
+        stderr.close()
+        process.wait()
+        if feeder is not None:
+            feeder.join(timeout=5)
+
+
 def _symbol_of(relative: str) -> str:
     head = relative.split("/", 1)[0]
     return head if head == META else head.upper()
@@ -335,6 +406,12 @@ class Source(Protocol):
         """The receipt of every file of that hour, keyed by the member path: row
         counts, receive spans and digests as the writer recorded them. Empty
         when the source carries no receipts for the hour."""
+
+    def raw_members(self, hour: str) -> list[Member]:
+        """The files of the hour's raw journal, `_raw/<file>` each; empty when the source holds none."""
+
+    def raw_manifest(self, hour: str) -> dict[str, dict[str, Any]]:
+        """Those files' receipts, keyed by the member path."""
 
 
 def _venue_from_name(name: str) -> str | None:
@@ -373,6 +450,22 @@ def _block_venue(root: Path) -> str | None:
         raise SourceError(f"{root}: a block file under it is not readable: {exc}") from exc
 
 
+def _journal_venue(root: Path) -> str | None:
+    """The venue a root's raw journal names: a recorder killed before its first status left no other word."""
+
+    from market_tape.raw import JournalError, JournalFile, first_about
+
+    for path in sorted((root / RAW).glob(f"*/*/*{RAW_SUFFIX}*")):
+        name = parse_raw_name(path.name)
+        if name is None:
+            continue
+        with contextlib.suppress(OSError, JournalError):
+            venue = first_about([JournalFile(name, RawFileMember(RAW, f"{RAW}/{path.name}", path))]).get("venue")
+            if venue:
+                return str(venue)
+    return None
+
+
 def _status_venue(root: Path) -> str | None:
     """The venue the recorder's status file names; a status file that cannot be read is refused."""
 
@@ -406,7 +499,10 @@ class HostRoot:
         self.skipped_rows = 0
         self.venue = _venue_or_refuse(
             venue,
-            _status_venue(self.root) or _venue_from_name(self.root.name) or _block_venue(self.root),
+            _status_venue(self.root)
+            or _venue_from_name(self.root.name)
+            or _block_venue(self.root)
+            or _journal_venue(self.root),
             str(self.root),
         )
         self._members: dict[str, list[Member]] = {}
@@ -415,7 +511,7 @@ class HostRoot:
 
     @staticmethod
     def looks_like(path: Path) -> bool:
-        if (path / "manifest.jsonl").is_file() or (path / "status.json").is_file():
+        if (path / "manifest.jsonl").is_file() or (path / "status.json").is_file() or (path / RAW).is_dir():
             return True
         for day in path.iterdir():
             if not day.is_dir() or not DAY_RE.match(day.name):
@@ -463,6 +559,28 @@ class HostRoot:
             path[len(prefix) :]: row for path, row in self._all_receipts().items() if path.startswith(prefix)
         }
 
+    def raw_members(self, hour: str) -> list[Member]:
+        """Listed afresh on every call: the journal's files are compressed and
+        pruned on their own clock. A file beside its archive is the archive."""
+
+        directory = self._raw_directory(hour)
+        found: dict[tuple[str, int, int, int], Path] = {}
+        with contextlib.suppress(FileNotFoundError):
+            for path in directory.iterdir():
+                name = parse_raw_name(path.name)
+                if name is not None and (name[:4] not in found or name.state == ".zst"):
+                    found[name[:4]] = path
+        return [RawFileMember(RAW, f"{RAW}/{path.name}", path) for path in sorted(found.values())]
+
+    def raw_manifest(self, hour: str) -> dict[str, dict[str, Any]]:
+        prefix = f"{self._raw_directory(hour).relative_to(self.root)}/"
+        return {
+            f"{RAW}/{path[len(prefix) :]}": row for path, row in self._all_receipts().items() if path.startswith(prefix)
+        }
+
+    def _raw_directory(self, hour: str) -> Path:
+        return self.root / RAW / self._directory(hour).relative_to(self.root)
+
     def _all_receipts(self) -> dict[str, dict[str, Any]]:
         path = self.root / "manifest.jsonl"
         try:
@@ -497,6 +615,14 @@ def _tar_members(archive: Path) -> list[Member]:
     return members
 
 
+def _raw_tar_members(archive: Path) -> list[Member]:
+    return [
+        TarMember(RAW, f"{RAW}/{member.name}", member.archive, member.name, member.info)
+        for member in cast("list[TarMember]", _tar_members(archive))
+        if parse_raw_name(member.name) is not None
+    ]
+
+
 def _tar_manifest(archive: Path) -> dict[str, dict[str, Any]]:
     """The receipts `MANIFEST.json` carries, by the member path they name."""
 
@@ -518,6 +644,10 @@ def _tar_manifest(archive: Path) -> dict[str, dict[str, Any]]:
         if isinstance(row, Mapping) and row.get("path"):
             rows[str(row["path"])] = dict(row)
     return rows
+
+
+def _raw_receipts(manifest: Mapping[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {f"{RAW}/{path}": row for path, row in manifest.items()}
 
 
 class _TarIndex:
@@ -583,10 +713,18 @@ class ArchiveDir:
             return {}
         return self._index.manifest(archive)
 
-    def _archives(self) -> dict[str, Path]:
+    def raw_members(self, hour: str) -> list[Member]:
+        archive = self._archives(RAW_ARCHIVE_NAME_RE).get(hour)
+        return [] if archive is None else _raw_tar_members(archive)
+
+    def raw_manifest(self, hour: str) -> dict[str, dict[str, Any]]:
+        archive = self._archives(RAW_ARCHIVE_NAME_RE).get(hour)
+        return {} if archive is None else _raw_receipts(self._index.manifest(archive))
+
+    def _archives(self, named: re.Pattern[str] = ARCHIVE_NAME_RE) -> dict[str, Path]:
         found: dict[str, Path] = {}
         for path in self.root.glob("*/*/*/*.tar"):
-            match = ARCHIVE_NAME_RE.match(path.name)
+            match = named.match(path.name)
             if match is None:
                 continue
             day, hour = match.group(1), match.group(2)
@@ -644,6 +782,7 @@ class RcloneRemote:
         self.list_timeout = list_timeout
         self.copy_timeout = copy_timeout
         self._listing: dict[str, _RemoteArchive] | None = None
+        self._raw_listing: dict[str, _RemoteArchive] = {}
         self._index = _TarIndex()
 
     def hours(self) -> list[str]:
@@ -663,10 +802,19 @@ class RcloneRemote:
         local = self._cached(hour)
         return {} if local is None else self._index.manifest(local)
 
-    def _cached(self, hour: str) -> Path | None:
-        """The hour's archive in the local cache, fetched if it is not there yet."""
+    def raw_members(self, hour: str) -> list[Member]:
+        local = self._cached(hour, journal=True)
+        return [] if local is None else _raw_tar_members(local)
 
-        remote = self._remote_archives().get(hour)
+    def raw_manifest(self, hour: str) -> dict[str, dict[str, Any]]:
+        local = self._cached(hour, journal=True)
+        return {} if local is None else _raw_receipts(self._index.manifest(local))
+
+    def _cached(self, hour: str, *, journal: bool = False) -> Path | None:
+        """The hour's archive, or its raw journal's, in the local cache, fetched if it is not there yet."""
+
+        archives = self._remote_archives()
+        remote = (self._raw_listing if journal else archives).get(hour)
         if remote is None:
             return None
         local = self.root / remote.relative
@@ -712,14 +860,17 @@ class RcloneRemote:
         except ValueError as exc:
             raise RemoteCommandError("lsjson", self.remote_path, 0, f"unparseable listing: {exc}") from exc
         found: dict[str, _RemoteArchive] = {}
+        journals: dict[str, _RemoteArchive] = {}
         for row in rows:
             relative = str(row.get("Path") or "")
-            match = ARCHIVE_NAME_RE.match(relative.rsplit("/", 1)[-1])
-            if match is None:
-                continue
-            day, hour = match.group(1), match.group(2)
-            size = row.get("Size")
-            found[f"{day}T{hour}"] = _RemoteArchive(relative, int(size) if isinstance(size, int) and size >= 0 else None)
+            for named, into in ((ARCHIVE_NAME_RE, found), (RAW_ARCHIVE_NAME_RE, journals)):
+                match = named.match(relative.rsplit("/", 1)[-1])
+                if match is None:
+                    continue
+                size = row.get("Size")
+                known = int(size) if isinstance(size, int) and size >= 0 else None
+                into[f"{match.group(1)}T{match.group(2)}"] = _RemoteArchive(relative, known)
+        self._raw_listing = journals
         self._listing = found
         return found
 

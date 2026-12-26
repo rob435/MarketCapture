@@ -68,6 +68,8 @@ DEPTH_SNAPSHOT_WEIGHT = 20
 VENUE_WEIGHT_PER_MINUTE = 2_400
 #: What the snapshot lane spends of it: 50 snapshots a minute, leaving the open-interest poll and the table reads the rest.
 SNAPSHOT_WEIGHT_PER_MINUTE = 1_000
+#: What the open-interest polls of every interval spend of it, a weight of one a symbol.
+OPEN_INTEREST_WEIGHT_PER_MINUTE = 600
 #: Past this share of the venue's minute (its `X-MBX-USED-WEIGHT-1M` header),
 #: every lane waits out the minute: something else on the host is spending it.
 WEIGHT_THROTTLE_FRACTION = 0.75
@@ -206,8 +208,9 @@ class DepthSnapshotLane:
     wake: threading.Event = field(default_factory=threading.Event)
     #: Gapped symbols waiting for a snapshot, oldest request first (under `lock`).
     wanted: dict[str, None] = field(default_factory=dict)
-    #: Each symbol's current chain's first `U`, written with its request.
+    #: Each symbol's current chain's first `U` and first `pu`, written with its request.
     chain_first: dict[str, int] = field(default_factory=dict)
+    chain_previous: dict[str, int] = field(default_factory=dict)
     #: The UTC hour (`ns // HOUR_NS`) of each symbol's last emitted snapshot.
     snapshot_hour: dict[str, int] = field(default_factory=dict)
     retry_at: dict[str, float] = field(default_factory=dict)
@@ -223,12 +226,14 @@ class DepthSnapshotLane:
 
     # ------------------------------------------------------------ requests
 
-    def request(self, symbol: str, first_update_id: int) -> None:
-        """A chain starting at `first_update_id` needs a snapshot: the writer
+    def request(self, symbol: str, first_update_id: int, previous_update_id: int = 0) -> None:
+        """A chain starting at `first_update_id`, which names
+        `previous_update_id` as the one before it, needs a snapshot: the writer
         thread's call, on a gap only, so a clean diff never takes the lock."""
 
         with self.lock:
             self.chain_first[symbol] = first_update_id
+            self.chain_previous[symbol] = previous_update_id
             self.wanted[symbol] = None
         self.wake.set()
 
@@ -304,9 +309,9 @@ class DepthSnapshotLane:
         self.failures_in_row.pop(symbol, None)
         self.retry_at.pop(symbol, None)
         first = self.chain_first.get(symbol)
-        if first is not None and row["update_id"] < first:
+        if first is not None and row["update_id"] < first and row["update_id"] != self.chain_previous.get(symbol):
             # The REST answer predates the chain the tape holds: no diff on the
-            # tape can bracket it, so it would only re-base nothing.
+            # tape spans it or goes on from it, so it would only re-base nothing.
             self.stale += 1
             self.retry_at[symbol] = self.monotonic() + STALE_SNAPSHOT_RETRY_SECONDS
             self._again(symbol, gapped)
@@ -425,8 +430,8 @@ LANE_OFFSET_SECONDS = 180.0
 # feeds a config asks for. Request weight, were each to cost one (the docs
 # give these their own request limits instead): two a second is 120 of the
 # IP's 2,400 a minute, beside the snapshot lane's 1,000
-# (`SNAPSHOT_WEIGHT_PER_MINUTE`) and the open-interest poll's one per symbol
-# per interval (550 a minute at `open_interest:60`): 1,670, under the 1,800
+# (`SNAPSHOT_WEIGHT_PER_MINUTE`) and the open-interest polls' 600
+# (`OPEN_INTEREST_WEIGHT_PER_MINUTE`): 1,720, under the 1,800
 # (`WEIGHT_THROTTLE_FRACTION`) past which every lane waits out the minute.
 FUNDING_PAUSE_SECONDS = 1.0
 STATISTICS_PAUSE_SECONDS = 0.5

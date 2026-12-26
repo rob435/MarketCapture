@@ -37,7 +37,10 @@ def test_numbers_are_compared_as_decimals() -> None:
     assert number("100") == "100" and number("100.0") == "100"
     assert number("1e-7") == number("0.0000001")
     assert number("-0.0") == "0" and number("") == ""
-    assert number("0.12345678901234567891") != number("0.1234567890123457")
+    assert number("0.123456789012345") != number("0.123456789012346")
+    # What a double holds of it is all Tardis can state.
+    assert number("0.12345678901234567891") == number("0.12345678901234568")
+    assert number("5278431.390000000000001") == "5278431.39"
 
 
 def test_equal_trades_pass_whatever_their_spelling_and_receipt(tmp_path: Path) -> None:
@@ -93,8 +96,11 @@ def test_books_are_compared_by_the_book_they_build(tmp_path: Path) -> None:
 
 
 def test_a_snapshot_replaces_the_book(tmp_path: Path) -> None:
-    theirs = [*book(0, True, ("bid", "9", "1")), *book(1, False, ("bid", "7", "1")), *book(2, True, ("bid", "8", "1"))]
-    assert one(tmp_path, "incremental_book_L2", book(2, True, ("bid", "8", "1")), theirs).passed
+    last = book(2, True, ("bid", "8", "1"))
+    theirs = [*book(0, True, ("bid", "9", "1")), *book(1, False, ("bid", "7", "1")), *last]
+    assert one(tmp_path, "incremental_book_L2", last, theirs).passed
+    # Two snapshots with nothing between them are two books, not one.
+    assert one(tmp_path, "incremental_book_L2", last, [*book(1, True, ("bid", "9", "1")), *last]).passed
 
 
 def test_our_book_ending_early_is_missing(tmp_path: Path) -> None:

@@ -35,10 +35,14 @@ from market_tape.config import ConfigError, Feed
 from market_tape.jsonfast import loads as fast_loads
 from market_tape.registry import CHAIN_CONSECUTIVE, VenueSpec
 from market_tape.schema import (
+    Number,
     account_ratio_row,
     funding_row,
+    iso_ms,
+    kept_number,
     kline_row,
     liquidation_row,
+    table_number,
     ticker_row,
     trade_row,
     typed_book_row,
@@ -302,6 +306,8 @@ class SequenceState:
 
 
 class BybitAdapter:
+    #: A row says what its frame says, a change's `sequence_gap` and `previous_*` aside.
+    rows_stand_alone = True
     name = "bybit"
     #: The venue caps a connection's subscription list in characters, not topics.
     max_topics_per_connection: int | None = None
@@ -581,8 +587,8 @@ class BybitAdapter:
                     exchange_system_ts_ns=sent_ns,
                     exchange_ts_ns=int(trade.get("T") or message.get("ts") or 0) * 1_000_000,
                     trade_id=str(trade.get("i") or ""),
-                    price=float(trade.get("p") or 0.0),
-                    qty=float(trade.get("v") or 0.0),
+                    price=trade.get("p"),  # type: ignore[arg-type]  # a print without one is refused
+                    qty=trade.get("v"),  # type: ignore[arg-type]
                     side=side,
                 )
             )
@@ -595,13 +601,13 @@ class BybitAdapter:
         symbol = str(data.get("symbol") or "").upper()
         if not symbol:
             return []
-        values: dict[str, float | int] = {}
+        values: dict[str, Number] = {}
         for venue_name, stored_name in TICKER_FIELDS.items():
             raw = data.get(venue_name)
-            if raw in (None, ""):
+            if raw is None or raw == "":
                 continue
             try:
-                values[stored_name] = int(raw) if venue_name == "nextFundingTime" else float(raw)
+                values[stored_name] = int(raw) if venue_name == "nextFundingTime" else kept_number(raw, stored_name)
             except (TypeError, ValueError):
                 continue
         return [
@@ -639,8 +645,8 @@ class BybitAdapter:
                     exchange_system_ts_ns=int(message.get("ts") or 0) * 1_000_000,
                     exchange_ts_ns=int(liquidation.get("T") or 0) * 1_000_000,
                     position_side=position_side,
-                    qty=float(liquidation.get("v") or 0.0),
-                    bankruptcy_price=float(liquidation.get("p") or 0.0),
+                    qty=liquidation.get("v"),  # type: ignore[arg-type]  # refused without one
+                    bankruptcy_price=liquidation.get("p"),  # type: ignore[arg-type]
                 )
             )
         return output
@@ -685,6 +691,64 @@ class BybitAdapter:
         return output
 
 
+#: `instruments-info`'s `contractType` as Tardis's `type`, `contractType` and `inverse`.
+TARDIS_CONTRACTS = {
+    "LinearPerpetual": ("perpetual", "linear_perpetual", False),
+    "LinearFutures": ("future", "linear_future", False),
+    "InversePerpetual": ("perpetual", "inverse_perpetual", True),
+    "InverseFutures": ("future", "inverse_future", True),
+}
+#: `symbolType` as Tardis's `underlyingType`; a word not here is left out, as Tardis leaves out a class it has not mapped.
+TARDIS_UNDERLYING = {"": "native", "innovation": "native", "stock": "equity", "ETF": "equity", "commodity": "commodity", "forex": "fx"}
+#: The venue's published base tier of derivatives fees: illustrative, as Tardis's own are.
+MAKER_FEE, TAKER_FEE = 0.0002, 0.00055
+
+
+def tardis_instruments(instruments: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """`instruments-info` rows as Tardis's `InstrumentInfo` objects, by tape
+    symbol. A contract type Tardis has no word for is left out; a symbol whose
+    tick or step cannot be read is refused by name. `expiry` is the venue's
+    `deliveryTime`, which a perpetual states only once its last day is set.
+    How Tardis words `symbolType` is read off its documentation, unverified."""
+
+    found: dict[str, dict[str, Any]] = {}
+    for row in instruments:
+        symbol = str(row.get("symbol") or "").upper()
+        contract = TARDIS_CONTRACTS.get(str(row.get("contractType") or ""))
+        if not symbol or contract is None:
+            continue
+        price, lot = row.get("priceFilter") or {}, row.get("lotSizeFilter") or {}
+        info: dict[str, Any] = {
+            "id": symbol,
+            "exchange": "bybit",
+            "type": contract[0],
+            "active": row.get("status") == "Trading",
+            "baseCurrency": str(row["baseCoin"]),
+            "quoteCurrency": str(row["quoteCoin"]),
+            "priceIncrement": table_number(price.get("tickSize"), f"{symbol} tickSize"),
+            "amountIncrement": table_number(lot.get("qtyStep"), f"{symbol} qtyStep"),
+            "minTradeAmount": table_number(lot.get("minOrderQty"), f"{symbol} minOrderQty"),
+            "makerFee": MAKER_FEE,
+            "takerFee": TAKER_FEE,
+            "inverse": contract[2],
+            "contractType": contract[1],
+            "contractMultiplier": 1,
+            "settlementCurrency": str(row["settleCoin"]),
+        }
+        if lot.get("minNotionalValue") not in (None, ""):
+            info["minNotional"] = table_number(lot["minNotionalValue"], f"{symbol} minNotionalValue")
+        listed, delivery = int(row.get("launchTime") or 0), int(row.get("deliveryTime") or 0)
+        if listed > 0:
+            info["listing"] = iso_ms(listed)
+        if delivery > 0:
+            info["expiry"] = iso_ms(delivery)
+        underlying = TARDIS_UNDERLYING.get(str(row.get("symbolType") or ""))
+        if underlying is not None:
+            info["underlyingType"] = underlying
+        found[symbol] = info
+    return found
+
+
 SPEC = VenueSpec(
     name="bybit",
     markets=("linear",),
@@ -692,4 +756,5 @@ SPEC = VenueSpec(
     book_chain=CHAIN_CONSECUTIVE,
     tardis_exchange="bybit",
     tardis_book_depth=50,
+    tardis_instruments=tardis_instruments,
 )

@@ -35,14 +35,14 @@ STATUS: dict[str, Any] = {
     "tiers": [{"name": "crypto_perps", "symbols": 520, "topics": 2080, "feeds": ["book:50"], "shed": []}],
     "shards": [
         {
-            "index": 0, "connected": True, "reconnects": 2, "reanchors": 14, "resyncs": 3,
+            "index": 0, "leg": 0, "connected": True, "reconnects": 2, "reanchors": 14, "resyncs": 3,
             "link": {
                 "tcp": {"rtt_us": 72_500, "min_rtt_us": 70_100, "data_segs_in": 90_000, "rcv_ooopack": 45},
                 "ping_rtt_ms": 81.2, "reads": 4_000, "frames": 6_000, "dwell_max_ms": 3.5,
             },
         },
         {
-            "index": 1, "connected": True, "reconnects": 0, "reanchors": 13, "resyncs": 0,
+            "index": 1, "leg": 1, "connected": True, "reconnects": 0, "reanchors": 13, "resyncs": 0,
             "link": {
                 "tcp": {"rtt_us": 75_000, "min_rtt_us": 69_900, "data_segs_in": 10_000, "rcv_ooopack": 5},
                 "ping_rtt_ms": None, "reads": 1_000, "frames": 1_000, "dwell_max_ms": 0.0,
@@ -50,10 +50,19 @@ STATUS: dict[str, Any] = {
         },
         # A shard that is down reports the connection it lost; none of it is read.
         {
-            "index": 2, "connected": False, "reconnects": 5, "reanchors": 0, "resyncs": 1,
+            "index": 2, "leg": 1, "connected": False, "reconnects": 5, "reanchors": 0, "resyncs": 1,
             "link": {"tcp": {"rtt_us": 900_000, "min_rtt_us": 1}, "ping_rtt_ms": 999.0},
         },
     ],
+    "redundancy": {
+        "links": 2,
+        "legs": [
+            {"leg": 0, "first": 900, "repeats": 80, "only": 20, "shards": 1, "connected": 1, "reconnects": 2, "received_24h": 5},
+            {"leg": 1, "first": 100, "repeats": 880, "only": 20, "shards": 2, "connected": 1, "reconnects": 5, "received_24h": 5},
+        ],
+        "topics": {"both": 2_000, "one": 79, "none": 1},
+        "holding": 0,
+    },
     "lanes": 0,
     "bytes": {
         "received_total": 9_000_000_000,
@@ -97,6 +106,13 @@ STATUS: dict[str, Any] = {
         },
     },
     "queue_wait": {"samples": 31_004, "wait_mean_ms": 0.9, "wait_min_ms": 0.0, "wait_max_ms": 41.7},
+    "raw": {
+        "enabled": True,
+        "ship": False,
+        "frames": {"records": 36_000_000, "bytes": 7_200_000_000, "waiting_bytes": 65_536, "lost_records": 12, "failing": False},
+        "rows": {"records": 1_100, "bytes": 220_000, "waiting_bytes": 0, "lost_records": 0, "failing": True},
+        "repairs": {"marked": ["2026-09-25T07"], "running": None, "repaired": 2, "kept": 1, "last": None},
+    },
     "fast_json": True,
 }
 
@@ -205,10 +221,20 @@ def test_tape_fields_read_the_status_past_the_contract_the_process_and_the_uploa
     assert fields["link_ping_rtt_ms"] == 81.2
     assert fields["link_out_of_order"] == 0.0005
     assert fields["reader_frames_per_read"] == 1.4 and fields["reader_dwell_max_ms"] == 3.5
+    # Two links a topic: each leg's shards up, what only it brought, its slowest path, and the topics short of a link.
+    assert fields["links_a_topic"] == 2.0 and (fields["leg0_connected"], fields["leg1_connected"]) == (1.0, 1.0)
+    assert (fields["leg0_reconnects"], fields["leg1_reconnects"]) == (2.0, 5.0)
+    assert (fields["leg0_only_rows"], fields["leg1_only_rows"]) == (20.0, 20.0)
+    assert (fields["leg0_rtt_ms"], fields["leg1_rtt_ms"]) == (72.5, 75.0)
+    assert (fields["topics_both_up"], fields["topics_one_up"], fields["topics_none_up"]) == (2_000.0, 79.0, 1.0)
     # How long the capture queue held a frame, over the same interval.
     assert fields["queue_wait_samples"] == 31_004.0
     assert fields["queue_wait_mean_ms"] == 0.9 and fields["queue_wait_max_ms"] == 41.7
     assert fields["fast_json"] == 1.0
+    # The raw journal: the reader's stream, a refused write in either, and the hours repaired from it.
+    assert fields["raw_frames"] == 36_000_000.0 and fields["raw_bytes"] == 7_200_000_000.0
+    assert fields["raw_waiting_bytes"] == 65_536.0 and fields["raw_lost_frames"] == 12.0 and fields["raw_failing"] == 1.0
+    assert (fields["raw_marked_hours"], fields["raw_repaired_hours"], fields["raw_kept_hours"]) == (1.0, 2.0, 1.0)
     # The meter's `<tier>:<feed>` keys fold to feed classes, depth dropped.
     assert fields["bytes_24h_book"] == 4_000_000_000.0
     assert fields["bytes_24h_trades"] == 600_000_000.0

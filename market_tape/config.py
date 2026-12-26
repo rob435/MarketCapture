@@ -28,10 +28,17 @@ topics_per_connection = 150
 reanchor_each_hour = true      # re-subscribe books and tickers each UTC hour
                                # so every hour opens with a whole book and a
                                # whole ticker per symbol
+redundancy = 1                 # connections each topic rides: 1 | 2
 
 [snapshots]
 cadence = "day"                # how often the instrument and ticker tables are
                                # written: day | hour
+
+[raw]
+enabled = true                 # journal every frame as the venue sent it
+keep_hours = 24                # how long an hour's journal stays on this disk
+max_gb = 12                    # and at most this much of it, compressed or not
+ship = false                   # `pack` uploads each hour's journal beside its tar
 
 [budget]
 monthly_gb = 1300              # inbound allowance for this recorder
@@ -108,6 +115,25 @@ until the recorder has run that long. The ticker feed on a `listed` tier is
 the sensor; without it, a live universe sees only the names some tier already
 records. `exclude_tiers` removes names already covered by the named tiers.
 
+Redundant links: with `redundancy = 2` every topic is subscribed on two
+connections, on shards of their own, opened apart in time and to different
+addresses where the venue's name resolves to several. The writer merges the two
+into the tape one connection that never dropped would have written
+(`market_tape/merge.py`), so a drop, a reconnect or the hourly re-subscribe of
+one costs no row while the other is up. It is twice the connections, the
+subscriptions, the inbound bytes (`monthly_gb` counts both) and the raw journal;
+check them against the venue's limits per IP.
+
+Raw journal: the reader writes every frame to disk as the venue sent it, before
+anything parses it (`market_tape/raw.py`), and an hour the tape lost frames of
+is rebuilt from it (`market_tape/renormalize.py`). Its files count toward
+`storage.max_disk_gb`, and are the first to go when the disk is short: past
+`keep_hours` or `max_gb` they go whatever the disk holds, and under
+`max_disk_gb` or `min_free_disk_gb` every one of them goes before any tape does.
+An hour is rebuilt from its own journal and the one before it, so `keep_hours`
+is at least 3. With `ship`, `market_tape pack` uploads each finished hour's
+journal as `<day>T<HH>Z.raw.tar`; `keep_hours` has to outlast that upload.
+
 Budget: `monthly_gb` is this recorder's inbound allowance. The recorder
 projects a month from its last 24 hours of received bytes; when the projection
 is over the allowance it gives up the first entry of `shed` (a `tier:feed`
@@ -162,6 +188,7 @@ STICKY_KINDS = ("funding_below", "funding_above", "turnover_surge", "price_move"
 WINDOWED_KINDS = ("price_burst", "volume_burst", "oi_change")
 LIVE_KINDS = RANKED_KINDS + STICKY_KINDS
 SNAPSHOT_CADENCES = ("day", "hour")
+REDUNDANCY = (1, 2)
 DEFAULT_STICKY_HOURS = 48.0
 
 
@@ -174,8 +201,9 @@ class ConfigError(ValueError):
 #: stale against it.
 TABLE_KEYS: Mapping[str, frozenset[str]] = {
     "venue": frozenset({"name", "market", "ws_url", "rest_url"}),
-    "connection": frozenset({"topics_per_connection", "reanchor_each_hour"}),
+    "connection": frozenset({"topics_per_connection", "reanchor_each_hour", "redundancy"}),
     "snapshots": frozenset({"cadence"}),
+    "raw": frozenset({"enabled", "keep_hours", "max_gb", "ship"}),
     "budget": frozenset({"monthly_gb", "shed", "restore_below", "act_every_minutes"}),
     "tier": frozenset({"name", "feeds", "universe"}),
     "universe": frozenset(
@@ -317,6 +345,25 @@ class StorageSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class RawSettings:
+    """The raw journal's (`market_tape/raw.py`): whether there is one, what of
+    it stays on this disk, and whether `pack` uploads it.
+
+    A busy venue's journal is ~2 MB/s before compression and about a sixth of
+    that after, so `max_gb` binds before `keep_hours` there."""
+
+    enabled: bool = True
+    keep_hours: float = 24.0
+    max_gb: float = 12.0
+    ship: bool = False
+
+
+#: A rebuild reads the hour, the one before it, and what the next one's first
+#: file holds of it, once the hour is over.
+RAW_KEEP_HOURS_MIN = 3.0
+
+
+@dataclass(frozen=True, slots=True)
 class BudgetSettings:
     monthly_gb: float | None = None
     shed: tuple[tuple[str, str], ...] = ()
@@ -335,7 +382,10 @@ class CaptureConfig:
     #: something next to a snapshot in an earlier hour, and one hour of the
     #: archive cannot be replayed on its own.
     reanchor_each_hour: bool = True
+    #: The connections each topic rides.
+    redundancy: int = 1
     snapshot_cadence: str = "day"
+    raw: RawSettings = field(default_factory=RawSettings)
     budget: BudgetSettings = field(default_factory=BudgetSettings)
     source_path: Path | None = None
     extra: Mapping[str, Any] = field(default_factory=dict)
@@ -490,6 +540,32 @@ def _positive(table: Mapping[str, Any], name: str, default: float, *, section: s
     return number
 
 
+def _flag(table: Mapping[str, Any], name: str, default: bool, *, section: str) -> bool:
+    value = table.get(name, default)
+    if not isinstance(value, bool):
+        raise ConfigError(f"{section}.{name} must be true or false")
+    return value
+
+
+def _raw_journal(raw: Mapping[str, Any]) -> RawSettings:
+    if not isinstance(raw, Mapping):
+        raise ConfigError("[raw] must be a table")
+    _only_known(raw, "raw")
+    defaults = RawSettings()
+    keep_hours = _positive(raw, "keep_hours", defaults.keep_hours, section="raw")
+    if keep_hours < RAW_KEEP_HOURS_MIN:
+        raise ConfigError(f"raw.keep_hours must be at least {RAW_KEEP_HOURS_MIN:g}: an hour is rebuilt from its neighbours too")
+    settings = RawSettings(
+        enabled=_flag(raw, "enabled", defaults.enabled, section="raw"),
+        keep_hours=keep_hours,
+        max_gb=_positive(raw, "max_gb", defaults.max_gb, section="raw"),
+        ship=_flag(raw, "ship", defaults.ship, section="raw"),
+    )
+    if settings.ship and not settings.enabled:
+        raise ConfigError("raw.ship needs raw.enabled: there is no journal to upload")
+    return settings
+
+
 def _budget(raw: Mapping[str, Any], tiers: Iterable[Tier]) -> BudgetSettings:
     if not isinstance(raw, Mapping):
         raise ConfigError("[budget] must be a table")
@@ -568,9 +644,10 @@ def parse_config(data: Mapping[str, Any], *, base_dir: Path, source_path: Path |
     connection = data.get("connection") or {}
     _only_known(connection, "connection")
     topics_per_connection = int(_positive(connection, "topics_per_connection", 150, section="connection"))
-    reanchor = connection.get("reanchor_each_hour", True)
-    if not isinstance(reanchor, bool):
-        raise ConfigError("connection.reanchor_each_hour must be true or false")
+    reanchor = _flag(connection, "reanchor_each_hour", True, section="connection")
+    redundancy = connection.get("redundancy", 1)
+    if type(redundancy) is not int or redundancy not in REDUNDANCY:
+        raise ConfigError(f"connection.redundancy must be one of {REDUNDANCY}, got {redundancy!r}")
 
     snapshots = data.get("snapshots") or {}
     _only_known(snapshots, "snapshots")
@@ -606,7 +683,7 @@ def parse_config(data: Mapping[str, Any], *, base_dir: Path, source_path: Path |
         tiers.append(Tier(tier_name, feeds, universe))
 
     budget = _budget(data.get("budget") or {}, tiers)
-    known = {"schema", "venue", "storage", "connection", "snapshots", "budget", "tier"}
+    known = {"schema", "venue", "storage", "connection", "snapshots", "raw", "budget", "tier"}
     extra = {key: value for key, value in data.items() if key not in known}
     return CaptureConfig(
         venue=venue,
@@ -614,11 +691,53 @@ def parse_config(data: Mapping[str, Any], *, base_dir: Path, source_path: Path |
         tiers=tuple(tiers),
         topics_per_connection=topics_per_connection,
         reanchor_each_hour=reanchor,
+        redundancy=redundancy,
         snapshot_cadence=cadence,
+        raw=_raw_journal(data.get("raw") or {}),
         budget=budget,
         source_path=source_path,
         extra=extra,
     )
+
+
+def config_table(config: CaptureConfig) -> dict[str, Any]:
+    """`config` as the table `parse_config` reads it back from, every default
+    stated: what a recorder writes into its raw journal, so an hour is rebuilt
+    under the settings it was recorded with."""
+
+    def settings(values: Any, *skip: str) -> dict[str, Any]:
+        named = {item.name: getattr(values, item.name) for item in fields(values) if item.name not in skip}
+        return {name: value for name, value in named.items() if value is not None}
+
+    storage = settings(config.storage)
+    if config.storage.root is not None:
+        storage["root"] = str(config.storage.root)
+    budget = settings(config.budget, "shed")
+    budget["shed"] = [f"{tier}:{feed}" for tier, feed in config.budget.shed]
+    tiers = []
+    for tier in config.tiers:
+        universe = settings(tier.universe, "path")
+        if tier.universe.path is not None:
+            universe["path"] = str(tier.universe.path)
+        universe["symbols"] = list(tier.universe.symbols)
+        universe["exclude_tiers"] = list(tier.universe.exclude_tiers)
+        # A setting its kind does not use stands at its empty default, which the parser would refuse.
+        used = {name: value for name, value in universe.items() if value or name == "kind"}
+        tiers.append({"name": tier.name, "feeds": [feed.text for feed in tier.feeds], "universe": used})
+    return {
+        "schema": CONFIG_SCHEMA,
+        "venue": settings(config.venue),
+        "storage": storage,
+        "connection": {
+            "topics_per_connection": config.topics_per_connection,
+            "reanchor_each_hour": config.reanchor_each_hour,
+            "redundancy": config.redundancy,
+        },
+        "snapshots": {"cadence": config.snapshot_cadence},
+        "raw": settings(config.raw),
+        "budget": budget,
+        "tier": tiers,
+    }
 
 
 def load_config(path: Path, *, base_dir: Path | None = None) -> CaptureConfig:

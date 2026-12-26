@@ -10,15 +10,15 @@ path's streams, silently dropping the rest (measured 2026-09-25):
 
 | Path | Carries | Feeds here |
 | --- | --- | --- |
-| `/stream` (path-less, served as `/public`) | `<pair>@bookTicker`, `<pair>@depth<N>@100ms`, `<pair>@depth@100ms`, `<pair>@trade` | `book:1`, `book:5/10/20`, `book:1000`, `trades` |
+| `/public/stream` | `<pair>@bookTicker`, `<pair>@depth<N>@100ms`, `<pair>@depth@0ms`, `<pair>@trade` | `book:1`, `book:5/10/20`, `book:1000`, `trades` |
 | `/market/stream` | `<pair>@aggTrade`, `@markPrice@1s`, `@ticker`, `@kline_<i>`, `!forceOrder@arr` | `ticker`, `kline:<i>`, `liquidations` |
 
-(The `/stream` routing of `@depth@100ms` is assumed from its siblings; see
-"Measured versus assumed" below.)
-`wss://fstream.binance.com/stream` is the URL a live top-of-book reader of the
-venue takes, so the tape's top of book is that reader's stream, and `trades`
-is `@trade` on the same socket: every fill on the book (`BOOK_TRADE_TYPES`),
-rather than `aggTrade`, which only `/market` carries.
+`/public/stream` is the path tardis.dev has recorded from since 2026-03-18;
+the path-less `/stream`, which a live top-of-book reader of the venue takes,
+is served as the same one, so the tape's top of book is that reader's stream.
+`trades` is `@trade` on the same socket: every print but the ones the venue
+marks as made off the book (`OFF_BOOK_TRADE_TYPES`), rather than `aggTrade`,
+which only `/market` carries.
 `connection_group` names the path and a shard carries one. Streams are asked
 for with `SUBSCRIBE` frames on the open socket, 100 streams a frame, so a
 symbol listed mid-run joins a live connection.
@@ -33,8 +33,16 @@ shard reconnects.
 `book:1` and `book:5/10/20` rows are whole books (`bookTicker` the top level,
 `depth<N>` the top N) and every ticker frame is its stream's whole field set,
 so nothing here needs a subscription to anchor it: `anchored_topics` is empty
-and the hourly re-anchor sends nothing. Open interest is a REST poll: no
-stream pushes it.
+and the hourly re-anchor sends nothing. Open interest is a REST poll, as no
+stream pushes it: up to `OPEN_INTEREST_IN_FLIGHT` symbols at once, as many as
+tardis.dev asks for together, their starts evenly spaced so that they never
+pass `OPEN_INTEREST_WEIGHT_PER_MINUTE` and a 429 holds every one not yet
+asked. tardis.dev polls every six seconds, which that weight allows for 60
+symbols (`open_interest:6`); more are polled as often as it allows, and the
+lane says so once.
+
+A liquidation row is an order the venue calls `FILLED`, sized by what it
+filled (`z`), as tardis.dev reads the stream; any other status makes no row.
 
 The venue's histories no stream carries ride one hourly REST lane, the walk
 Bybit's lane runs (`market_tape/venues/lanes.py`): `funding` (settled
@@ -48,8 +56,8 @@ nothing twice; its pacing, and the arithmetic that keeps it and the other
 lanes under the venue's per-IP limits, are in `binance_rest.py`.
 
 `book:1000` is the full incremental book, recorded as tardis.dev records it:
-the diff stream `<pair>@depth@100ms` (`DIFF_DEPTH_SPEED`, on `/stream`) plus
-REST snapshots (`GET /fapi/v1/depth?limit=1000`). Each diff is one
+the diff stream `<pair>@depth@0ms` (`DIFF_DEPTH_SPEED`: every change as it is
+made, at a pace the venue sets) plus REST snapshots (`GET /fapi/v1/depth?limit=1000`). Each diff is one
 `orderbook_delta` row (`update_id` = `u`, `previous_update_id` = `pu`,
 `first_update_id` = `U`) flagged `sequence_gap` when it does not chain onto
 the last diff seen for its symbol (`pu != last u`) and on the first diff
@@ -68,14 +76,16 @@ the open-interest poll and the table reads) is what paces it:
 24-hour reconnect of ~550 diff symbols takes ~11 minutes to base them all,
 and the cells read `book_gap` until then.
 
-Measured versus assumed: every other stream above was measured against the
-venue; the diff book and the hourly lane were not. This sandbox cannot reach
-Binance (HTTP 451), so the diff stream's name, every REST path and answer
-shape the two lanes read, the `X-MBX-USED-WEIGHT-1M` header, `Retry-After`,
-the per-endpoint limits and the `U`/`u`/`pu` rules follow Binance's published
-USD-M documentation ("How to manage a local order book correctly", "Market
-Data Endpoints") and are verified only against injected fetches and local
-fake servers in the tests.
+Measured versus assumed: the streams above were measured against the venue on
+the path-less `/stream` and on `/market/stream`; the diff book, the hourly
+lane and the `/public/stream` spelling were not. This sandbox cannot reach
+Binance (HTTP 451), so `@depth@0ms` and `/public/stream` are what
+tardis.dev's published channel details and client state, and every REST path
+and answer shape the lanes read, the `X-MBX-USED-WEIGHT-1M` header,
+`Retry-After`, the per-endpoint limits and the `U`/`u`/`pu` rules follow
+Binance's published USD-M documentation ("How to manage a local order book
+correctly", "Market Data Endpoints"). All are verified only against injected
+fetches and local fake servers in the tests.
 """
 
 from __future__ import annotations
@@ -85,12 +95,24 @@ import json
 import logging
 import threading
 import time
+from decimal import Decimal
 from typing import Any, Callable, Iterable, Mapping
 
 from market_tape.config import ConfigError, Feed
 from market_tape.jsonfast import loads as fast_loads
 from market_tape.registry import CHAIN_SNAPSHOT_LANE, VenueSpec
-from market_tape.schema import TICKER_INT_FIELDS, kline_row, liquidation_row, ticker_row, trade_row, typed_book_row
+from market_tape.schema import (
+    TICKER_INT_FIELDS,
+    Number,
+    iso_ms,
+    kept_number,
+    kline_row,
+    liquidation_row,
+    table_number,
+    ticker_row,
+    trade_row,
+    typed_book_row,
+)
 from market_tape.venues import Emit
 from market_tape.venues.binance_rest import (
     DEPTH_SNAPSHOT_WEIGHT,
@@ -103,6 +125,7 @@ from market_tape.venues.binance_rest import (
     LANE_FEEDS,
     LANE_INTERVAL_SECONDS,
     LANE_OFFSET_SECONDS,
+    OPEN_INTEREST_WEIGHT_PER_MINUTE,
     SNAPSHOT_RETRY_MAX_SECONDS,
     SNAPSHOT_RETRY_MIN_SECONDS,
     SNAPSHOT_WEIGHT_PER_MINUTE,
@@ -125,7 +148,7 @@ from market_tape.venues.binance_rest import (
     funding_rows,
     statistics_rows,
 )
-from market_tape.venues.lanes import HourlyLane, LaneFeed, LaneState, RateLimited, RestBudget
+from market_tape.venues.lanes import LANE_POLL_SECONDS, HourlyLane, LaneFeed, LaneState, RateLimited, RestBudget
 
 # The REST side lives in `binance_rest`; its public names are this module's too.
 __all__ = [
@@ -148,9 +171,10 @@ __all__ = [
 PUBLIC_USDM_WS = "wss://fstream.binance.com"
 PUBLIC_REST = "https://fapi.binance.com"
 #: The path of each connection group under `ws_url`.
-GROUP_PATHS = {"public": "/stream", "market": "/market/stream"}
-#: The diff stream's update speed: `<pair>@depth@100ms`, the full book's increments.
-DIFF_DEPTH_SPEED = "100ms"
+GROUP_PATHS = {"public": "/public/stream", "market": "/market/stream"}
+#: The diff stream's update speed: `<pair>@depth@0ms`, the full book's
+#: increments unbatched, as tardis.dev has subscribed since 2020-01-07.
+DIFF_DEPTH_SPEED = "0ms"
 #: A diff stream's name after the pair.
 DIFF_SUFFIX = f"depth@{DIFF_DEPTH_SPEED}"
 #: `book:1` is `bookTicker`; 5, 10 and 20 are the partial-book streams; 1000
@@ -158,17 +182,21 @@ DIFF_SUFFIX = f"depth@{DIFF_DEPTH_SPEED}"
 BOOK_LEVELS = (1, 5, 10, 20, DIFF_BOOK_LEVELS)
 LIQUIDATION_STREAM = "!forceOrder@arr"
 KLINE_INTERVALS = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M")
-#: The streams the `/stream` path carries, by suffix; every other stream rides `/market`.
+#: The streams the `/public` path carries, by suffix; every other stream rides `/market`.
 PUBLIC_SUFFIXES = ("bookTicker", "trade")
 #: Streams one connection may carry, and streams one `SUBSCRIBE` frame names.
 MAX_STREAMS = 1024
 STREAMS_PER_FRAME = 100
-#: `@trade` types (`X`) that are a taker crossing the book: `MARKET`, and
-#: `RPI`, a fill against a retail-price-improvement maker the API book does
-#: not show. Every other type is dropped and the first row of each logged:
-#: `NA` (measured 2026-09-25) arrives at zero price and size.
-BOOK_TRADE_TYPES = frozenset({"MARKET", "RPI"})
-OPEN_INTEREST_PAUSE_SECONDS = 0.05
+#: `@trade` types (`X`) that are no print on the book, the ones tardis.dev
+#: leaves out: `NA` (measured 2026-09-25) arrives at zero price and size. They
+#: make no row and the first of each is logged. Any other type is a print:
+#: `MARKET`, `RPI` (a fill against a retail-price-improvement maker the API
+#: book does not show), and one the venue has yet to name.
+OFF_BOOK_TRADE_TYPES = frozenset({"NA", "ADL", "INSURANCE_FUND"})
+#: Open-interest polls of one interval in flight at once. How often they start
+#: is `OPEN_INTEREST_WEIGHT_PER_MINUTE`, a weight of one a symbol
+#: (`binance_rest.py`, "Pacing", holds the sum of the lanes).
+OPEN_INTEREST_IN_FLIGHT = 10
 
 MARK_PRICE_FIELDS = {"p": "mark_price", "i": "index_price", "r": "funding_rate", "T": "next_funding_time_ms"}
 DAY_TICKER_FIELDS = {"c": "last_price", "q": "turnover_24h", "v": "volume_24h", "P": "price_change_24h_pct"}
@@ -182,14 +210,23 @@ def _level(price: Any, size: Any) -> list[list[str]]:
     return [[str(price), str(size)]]
 
 
-def _ticker_values(data: Mapping[str, Any], fields: Mapping[str, str]) -> dict[str, float | int]:
-    values: dict[str, float | int] = {}
+def _ticker_values(data: Mapping[str, Any], fields: Mapping[str, str]) -> dict[str, Number]:
+    values: dict[str, Number] = {}
     for venue_name, stored_name in fields.items():
-        number = _float(data.get(venue_name))
-        if number is None:
+        raw = data.get(venue_name)
+        if raw is None or raw == "":
             continue
-        values[stored_name] = int(number) if stored_name in TICKER_INT_FIELDS else number
+        try:
+            values[stored_name] = int(raw) if stored_name in TICKER_INT_FIELDS else kept_number(raw, stored_name)
+        except (TypeError, ValueError):
+            continue
     return values
+
+
+def _hundredth(percent: Number) -> str:
+    """A percentage as the fraction it is, digit for digit."""
+
+    return format(Decimal(str(percent)).scaleb(-2), "f")
 
 
 class BinanceAdapter:
@@ -214,6 +251,12 @@ class BinanceAdapter:
         #: The IP's standing with the venue, shared by every lane: a 429 on one pauses all.
         self.rest_budget = RestBudget(VENUE_WEIGHT_PER_MINUTE, WEIGHT_THROTTLE_FRACTION)
         self.depth_snapshots = DepthSnapshotLane(rest_url=self.rest_url, venue=self.name, budget=self.rest_budget)
+        #: When the next open-interest poll may start, shared by the
+        #: lanes of every interval (under `open_interest_lock`), and the
+        #: intervals already said to be longer than asked.
+        self.open_interest_lock = threading.Lock()
+        self.open_interest_next_at = 0.0
+        self.open_interest_stretched: set[float] = set()
         #: The hourly lane's stamps and health: the adapter's, so they outlive a lane restart.
         self.lane_state = LaneState()
         #: The hourly lane's two fetches, looked up at each request (a test swaps them).
@@ -290,6 +333,12 @@ class BinanceAdapter:
             pair, _, suffix = topic.partition("@")
             if suffix == DIFF_SUFFIX:
                 self.diff_last_u.pop(pair.upper(), None)
+
+    def rebase_book(self, row: Mapping[str, Any]) -> None:
+        """The merged tape of two links lost a diff book's chain at `row`, which
+        this adapter's own frames may not show: ask the lane for a snapshot."""
+
+        self.depth_snapshots.request(row["symbol"], row["first_update_id"], row["previous_update_id"])
 
     def lane_status(self) -> dict[str, Any]:
         return {
@@ -413,35 +462,66 @@ class BinanceAdapter:
         )
 
     def _open_interest_lane(self, symbols: list[str], seconds: float, emit: Emit, stop: threading.Event) -> None:
+        shortest = 60.0 * len(symbols) / OPEN_INTEREST_WEIGHT_PER_MINUTE
+        if shortest > seconds and seconds not in self.open_interest_stretched:
+            self.open_interest_stretched.add(seconds)
+            logging.warning(
+                "binance open interest of %d symbols is polled every %.1fs, not %gs: %d polls a minute is the lane's share",
+                len(symbols),
+                shortest,
+                seconds,
+                OPEN_INTEREST_WEIGHT_PER_MINUTE,
+            )
+        free = threading.Semaphore(OPEN_INTEREST_IN_FLIGHT)
         while not stop.is_set():
             started = time.monotonic()
             for symbol in symbols:
-                if stop.is_set():
+                while not free.acquire(timeout=LANE_POLL_SECONDS):
+                    if stop.is_set():
+                        return
+                if stop.wait(self._open_interest_turn()):
                     return
                 # A 429 on any lane, or a heavy minute, holds the polls too.
                 paused = self.rest_budget.wait_seconds(time.monotonic())
                 if paused > 0 and stop.wait(paused):
                     return
-                try:
-                    emit(self.open_interest_row(symbol))
-                except RateLimited as exc:
-                    self.rest_budget.note_rate_limited(exc.retry_after, time.monotonic(), time.time_ns())
-                    logging.warning("binance open interest polls paused %.0fs: %s", exc.retry_after, exc)
-                except Exception as exc:  # noqa: BLE001 - one symbol's failed poll must not end the lane
-                    logging.warning("open interest poll for %s failed: %s", symbol, exc)
-                if stop.wait(OPEN_INTEREST_PAUSE_SECONDS):
-                    return
+                # A daemon: a slow answer holds neither the next symbol nor the recorder's exit.
+                threading.Thread(
+                    target=self._poll_open_interest, args=(symbol, emit, stop, free), name="tape-binance-oi-poll", daemon=True
+                ).start()
             stop.wait(max(0.0, seconds - (time.monotonic() - started)))
+
+    def _open_interest_turn(self) -> float:
+        """Seconds until the next poll of any interval may start, its share of the minute taken."""
+
+        with self.open_interest_lock:
+            now = time.monotonic()
+            starts = max(now, self.open_interest_next_at)
+            self.open_interest_next_at = starts + 60.0 / OPEN_INTEREST_WEIGHT_PER_MINUTE
+            return starts - now
+
+    def _poll_open_interest(self, symbol: str, emit: Emit, stop: threading.Event, free: threading.Semaphore) -> None:
+        try:
+            row = self.open_interest_row(symbol)
+            if not stop.is_set():
+                emit(row)
+        except RateLimited as exc:
+            self.rest_budget.note_rate_limited(exc.retry_after, time.monotonic(), time.time_ns())
+            logging.warning("binance open interest polls paused %.0fs: %s", exc.retry_after, exc)
+        except Exception as exc:  # noqa: BLE001 - one symbol's failed poll must not end the lane
+            logging.warning("open interest poll for %s failed: %s", symbol, exc)
+        finally:
+            free.release()
 
     def open_interest_row(self, symbol: str) -> dict[str, Any]:
         payload, used = fetch_open_interest(self.rest_url, symbol)
         received_ns = time.time_ns()
         self.rest_budget.note_weight(used, time.monotonic(), received_ns)
-        count = _float(payload.get("openInterest")) or 0.0
-        values: dict[str, float | int] = {"open_interest": count}
+        count = kept_number(payload.get("openInterest"), "openInterest")
+        values: dict[str, Number] = {"open_interest": count}
         mark = self.marks.get(symbol)
         if mark is not None:
-            values["open_interest_value"] = count * mark
+            values["open_interest_value"] = float(count) * mark
         return ticker_row(
             venue=self.name,
             symbol=symbol,
@@ -625,7 +705,7 @@ class BinanceAdapter:
         gap = last is None or previous != last
         self.diff_last_u[symbol] = update_id
         if gap:
-            self.depth_snapshots.request(symbol, first)
+            self.depth_snapshots.request(symbol, first, previous)
         return [
             typed_book_row(
                 self.name,
@@ -650,15 +730,13 @@ class BinanceAdapter:
 
     def _trade(self, data: Mapping[str, Any], received_ns: int, received_mono_ns: int) -> list[dict[str, Any]]:
         symbol = str(data.get("s") or "").upper()
-        price = _float(data.get("p"))
-        qty = _float(data.get("q"))
         kind = data.get("X")
-        if kind is not None and kind not in BOOK_TRADE_TYPES:
+        if kind in OFF_BOOK_TRADE_TYPES:
             if kind not in self.dropped_trade_types:
                 self.dropped_trade_types.add(str(kind))
                 logging.info("binance @trade type %r is not a print on the book; its rows are dropped", kind)
             return []
-        if not symbol or price is None or qty is None:
+        if not symbol:
             return []
         return [
             trade_row(
@@ -669,8 +747,8 @@ class BinanceAdapter:
                 exchange_system_ts_ns=_ns(data.get("E")),
                 exchange_ts_ns=_ns(data.get("T") or data.get("E")),
                 trade_id=str(data.get("t") or ""),
-                price=price,
-                qty=qty,
+                price=data.get("p"),  # type: ignore[arg-type]  # a print without one is refused
+                qty=data.get("q"),  # type: ignore[arg-type]
                 # `m` is "the buyer was the maker", so the aggressor sold.
                 side="Sell" if data.get("m") else "Buy",
             )
@@ -683,8 +761,12 @@ class BinanceAdapter:
         if not symbol:
             return []
         values = _ticker_values(data, fields)
+        if fields is MARK_PRICE_FIELDS and not (values.get("next_funding_time_ms") and "funding_rate" in values):
+            # A delivery contract settles no funding: it states an empty rate and an instant of 0.
+            values.pop("next_funding_time_ms", None)
+            values.pop("funding_rate", None)
         for name in PERCENT_FIELDS & values.keys():
-            values[name] = float(values[name]) / 100.0
+            values[name] = _hundredth(values[name])
         mark = values.get("mark_price")
         if mark is not None:
             self.marks[symbol] = float(mark)
@@ -712,9 +794,7 @@ class BinanceAdapter:
             symbol = str(order.get("s") or "").upper()
             # The order closes the position, so the position sat the other way.
             position_side = {"SELL": "Buy", "BUY": "Sell"}.get(str(order.get("S") or "").upper(), "")
-            qty = _float(order.get("q"))
-            price = _float(order.get("p"))
-            if not symbol or not position_side or qty is None or price is None:
+            if not symbol or not position_side or order.get("X") != "FILLED":
                 continue
             output.append(
                 liquidation_row(
@@ -725,8 +805,8 @@ class BinanceAdapter:
                     exchange_system_ts_ns=_ns(event.get("E")),
                     exchange_ts_ns=_ns(order.get("T")),
                     position_side=position_side,
-                    qty=qty,
-                    bankruptcy_price=price,
+                    qty=order.get("z"),  # type: ignore[arg-type]  # refused without one
+                    bankruptcy_price=order.get("p"),  # type: ignore[arg-type]
                 )
             )
         return output
@@ -762,6 +842,73 @@ class BinanceAdapter:
             return []
 
 
+#: `exchangeInfo`'s `contractType` as Tardis's `type` and `contractType`. The
+#: venue files stocks and commodities under a perpetual type of their own.
+TARDIS_CONTRACTS = {
+    "PERPETUAL": ("perpetual", "linear_perpetual"),
+    "PERPETUAL_DELIVERING": ("perpetual", "linear_perpetual"),
+    "TRADIFI_PERPETUAL": ("perpetual", "linear_perpetual"),
+    "CURRENT_QUARTER": ("future", "linear_future"),
+    "NEXT_QUARTER": ("future", "linear_future"),
+    "CURRENT_QUARTER_DELIVERING": ("future", "linear_future"),
+    "NEXT_QUARTER_DELIVERING": ("future", "linear_future"),
+}
+#: `exchangeInfo`'s `underlyingType` as Tardis's; a word not here is left out, as Tardis leaves out a class it has not mapped.
+TARDIS_UNDERLYING = {"COIN": "native", "INDEX": "index", "EQUITY": "equity", "COMMODITY": "commodity", "PREMARKET": "pre_market"}
+#: The delivery date the venue gives a contract that has none.
+NO_DELIVERY_MS = 4_133_404_800_000
+#: The venue's published base tier of USD-M fees: illustrative, as Tardis's own are.
+MAKER_FEE, TAKER_FEE = 0.0002, 0.0005
+
+
+def tardis_instruments(instruments: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """`exchangeInfo`'s symbols as Tardis's `InstrumentInfo` objects, by tape
+    symbol. The id is lower case, as the venue's streams and Tardis's
+    `availableSymbols` spell it. A contract type Tardis has no word for is
+    left out; a symbol whose tick or step cannot be read is refused by name.
+
+    The venue answers this sandbox 451: the row's shape is its published docs'."""
+
+    found: dict[str, dict[str, Any]] = {}
+    for row in instruments:
+        symbol = str(row.get("symbol") or "").upper()
+        contract = TARDIS_CONTRACTS.get(str(row.get("contractType") or ""))
+        if not symbol or contract is None:
+            continue
+        filters = {str(entry.get("filterType")): entry for entry in row.get("filters") or [] if isinstance(entry, Mapping)}
+        price, lot = filters.get("PRICE_FILTER") or {}, filters.get("LOT_SIZE") or {}
+        info: dict[str, Any] = {
+            "id": symbol.lower(),
+            "exchange": "binance-futures",
+            "type": contract[0],
+            "active": row.get("status") == "TRADING",
+            "baseCurrency": str(row["baseAsset"]),
+            "quoteCurrency": str(row["quoteAsset"]),
+            "priceIncrement": table_number(price.get("tickSize"), f"{symbol} tickSize"),
+            "amountIncrement": table_number(lot.get("stepSize"), f"{symbol} stepSize"),
+            "minTradeAmount": table_number(lot.get("minQty"), f"{symbol} minQty"),
+            "makerFee": MAKER_FEE,
+            "takerFee": TAKER_FEE,
+            "inverse": False,
+            "contractType": contract[1],
+            "contractMultiplier": 1,
+            "settlementCurrency": str(row["marginAsset"]),
+        }
+        notional = (filters.get("MIN_NOTIONAL") or {}).get("notional")
+        if notional not in (None, ""):
+            info["minNotional"] = table_number(notional, f"{symbol} notional")
+        listed, delivery = int(row.get("onboardDate") or 0), int(row.get("deliveryDate") or 0)
+        if listed > 0:
+            info["listing"] = iso_ms(listed)
+        if 0 < delivery < NO_DELIVERY_MS:
+            info["expiry"] = iso_ms(delivery)
+        underlying = TARDIS_UNDERLYING.get(str(row.get("underlyingType") or ""))
+        if underlying is not None:
+            info["underlyingType"] = underlying
+        found[symbol] = info
+    return found
+
+
 SPEC = VenueSpec(
     name="binance",
     markets=("usdm",),
@@ -769,4 +916,5 @@ SPEC = VenueSpec(
     book_chain=CHAIN_SNAPSHOT_LANE,
     tardis_exchange="binance-futures",
     tardis_book_depth=DIFF_BOOK_LEVELS,
+    tardis_instruments=tardis_instruments,
 )

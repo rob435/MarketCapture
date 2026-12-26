@@ -17,6 +17,7 @@ from market_tape.load import open_source
 from market_tape.schema import book_row, liquidation_row, parse_row, ticker_row, trade_row
 from market_tape.tardis import (
     COLUMNS,
+    DEFAULT_TYPES,
     TYPES,
     ExportError,
     _text,
@@ -142,8 +143,8 @@ def test_a_part_of_a_day_is_refused_unless_asked(tmp_path: Path, capsys: pytest.
 
 
 def test_unknown_type_and_venue_are_refused(tmp_path: Path) -> None:
-    with pytest.raises(ExportError, match="no such type 'quotes'"):
-        export_days(str(HOST), [DAY], tmp_path, allow_partial=True, types=["quotes"])
+    with pytest.raises(ExportError, match="no such type 'options_chain'"):
+        export_days(str(HOST), [DAY], tmp_path, allow_partial=True, types=["options_chain"])
     with pytest.raises(ExportError, match="no exchange for venue 'kraken'"):
         export_days(str(HOST), [DAY], tmp_path, allow_partial=True, venue="kraken")
 
@@ -163,7 +164,7 @@ def test_text_is_decimal_and_exact() -> None:
         _text(float("nan"))
     assert day_range("2026-08-30", "2026-08-30") == ["2026-08-30"]
     assert day_range("2026-08-30", "2026-09-01") == ["2026-08-30", "2026-08-31"]
-    assert TYPES == tuple(COLUMNS)
+    assert TYPES == tuple(COLUMNS) and set(DEFAULT_TYPES) < set(TYPES)
 
 
 def _bybit_book(at_ms: int, snapshot: bool, update_id: int, bids: list[list[str]], asks: list[list[str]], *,
@@ -235,15 +236,18 @@ def _binance(at_ms: int, *, snapshot: bool = False, u: int, first: int = 0, prev
 
 
 def _replay(rows: list[dict[str, str]]) -> tuple[dict[str, str], dict[str, str]]:
+    """The book a file ends on, read as Tardis documents it: a snapshot starts
+    where the row before was none, or was of one with another `local_timestamp`."""
+
     bids: dict[str, str] = {}
     asks: dict[str, str] = {}
-    in_snapshot = False
+    snapshot_of = ""
     for row in rows:
         snapshot = row["is_snapshot"] == "true"
-        if snapshot and not in_snapshot:
+        if snapshot and snapshot_of != row["local_timestamp"]:
             bids.clear()
             asks.clear()
-        in_snapshot = snapshot
+        snapshot_of = row["local_timestamp"] if snapshot else ""
         side = bids if row["side"] == "bid" else asks
         if float(row["amount"]) > 0:
             side[row["price"]] = row["amount"]
@@ -285,15 +289,18 @@ def test_binance_snapshot_lands_after_diffs_and_the_file_reads_in_order(tmp_path
     stamps = [int(row["local_timestamp"]) for row in rows]
     assert stamps == sorted(stamps)
     assert entry["book_depth"] == 1000 and entry["book_stale_snapshots"] == 1
-    # Nothing before the first snapshot; the diffs it does not cover follow it, stamped with it.
+    # Nothing before the first snapshot; the diffs it does not cover are taken
+    # into it, as Tardis's client takes them, and it is stamped by its own time.
     first_snapshot_us = (DAY_NS + 350 * MS) // 1_000
-    assert [(row["is_snapshot"], row["side"], row["price"], row["local_timestamp"]) for row in rows[:5]] == [
+    assert [(row["is_snapshot"], row["side"], row["price"], row["local_timestamp"]) for row in rows[:6]] == [
         ("true", "bid", "100", str(first_snapshot_us)),
         ("true", "bid", "98", str(first_snapshot_us)),
+        ("true", "bid", "99", str(first_snapshot_us)),
         ("true", "ask", "102", str(first_snapshot_us)),
-        ("false", "bid", "99", str(first_snapshot_us)),
-        ("false", "ask", "101", str(first_snapshot_us)),
+        ("true", "ask", "101", str(first_snapshot_us)),
+        ("false", "bid", "98", str((DAY_NS + 400 * MS) // 1_000)),
     ]
+    assert rows[0]["timestamp"] == str((DAY_NS + 344 * MS) // 1_000)
     assert _replay(rows) == ({"100": "6", "97": "1"}, {"103": "6", "104": "1"})
 
     # The same tape through `Book`, the tape's own reader, ends on the same book.
@@ -446,7 +453,7 @@ def test_a_binance_symbol_day_exports_its_ticker_open_interest_liquidations_and_
     rows += frame(
         60,
         "!forceOrder@arr",
-        {"e": "forceOrder", "E": day_ms + 59, "o": {"s": "BTCUSDT", "S": "BUY", "q": "1", "p": "83900", "T": day_ms + 58}},
+        {"e": "forceOrder", "E": day_ms + 59, "o": {"s": "BTCUSDT", "S": "BUY", "q": "1", "p": "83900", "X": "FILLED", "z": "1", "T": day_ms + 58}},
     )
     rows += frame(
         70,
@@ -468,20 +475,22 @@ def test_a_binance_symbol_day_exports_its_ticker_open_interest_liquidations_and_
     assert [(row["timestamp"], row["local_timestamp"]) for row in tickers] == [
         (str(day_us + 18_000), str(day_us + 20_000)),
         (str(day_us + 29_000), str(day_us + 30_000)),
-        (str(day_us + 35_000), str(day_us + 40_000)),
+        # A poll moves a value, never the venue's stamp: Tardis's rule.
+        (str(day_us + 29_000), str(day_us + 40_000)),
     ]
     assert tickers[-1] == {
         "exchange": "binance-futures",
         "symbol": "BTCUSDT",
-        "timestamp": str(day_us + 35_000),
+        "timestamp": str(day_us + 29_000),
         "local_timestamp": str(day_us + 40_000),
         "funding_timestamp": str((day_ms + 8 * 3_600_000) * 1_000),
         "funding_rate": "0.00003805",
         "predicted_funding_rate": "",
         "open_interest": "10659.509",
-        "last_price": "83680.1",
+        # The venue's own text, digit for digit.
+        "last_price": "83680.10",
         "index_price": "83675.06511628",
-        "mark_price": "83681.2",
+        "mark_price": "83681.20000000",
     }
     assert tickers[0]["open_interest"] == "" and tickers[0]["last_price"] == ""
 

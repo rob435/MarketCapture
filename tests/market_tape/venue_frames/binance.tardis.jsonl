@@ -1,0 +1,10 @@
+{"type":"book_change","symbol":"BTCUSDT","exchange":"binance-futures","isSnapshot":true,"bids":[{"price":83680,"amount":7.816},{"price":83679.9,"amount":0.5}],"asks":[{"price":83680.1,"amount":1.566},{"price":83680.2,"amount":2}],"timestamp":1798286400002000,"localTimestamp":1798286400004000}
+{"type":"book_change","symbol":"BTCUSDT","exchange":"binance-futures","isSnapshot":false,"bids":[{"price":83679.8,"amount":3}],"asks":[{"price":83680.3,"amount":0.002}],"timestamp":1798286400005000,"localTimestamp":1798286400005000}
+{"type":"book_change","symbol":"BTCUSDT","exchange":"binance-futures","isSnapshot":false,"bids":[],"asks":[{"price":83680.1,"amount":0}],"timestamp":1798286400006000,"localTimestamp":1798286400008000}
+{"type":"book_ticker","symbol":"BTCUSDT","exchange":"binance-futures","askAmount":1.566,"askPrice":83680.1,"bidPrice":83680,"bidAmount":7.816,"timestamp":1798286400007000,"localTimestamp":1798286400009000}
+{"type":"trade","symbol":"BTCUSDT","exchange":"binance-futures","id":"8121136411","price":83680,"amount":0.001,"side":"sell","timestamp":1798286400008000,"localTimestamp":1798286400010000}
+{"type":"trade","symbol":"BTCUSDT","exchange":"binance-futures","id":"8121136412","price":83680.1,"amount":0.25,"side":"buy","timestamp":1798286400009000,"localTimestamp":1798286400011000}
+{"type":"derivative_ticker","symbol":"BTCUSDT","exchange":"binance-futures","fundingRate":0.0001,"fundingTimestamp":1798300800000000,"indexPrice":83702.55,"markPrice":83681.2,"timestamp":1798286400010000,"localTimestamp":1798286400013000}
+{"type":"derivative_ticker","symbol":"BTCUSDT","exchange":"binance-futures","lastPrice":83680.1,"fundingRate":0.0001,"fundingTimestamp":1798300800000000,"indexPrice":83702.55,"markPrice":83681.2,"timestamp":1798286400011000,"localTimestamp":1798286400014000}
+{"type":"liquidation","symbol":"BTCUSDT","exchange":"binance-futures","price":83500.1,"amount":0.014,"side":"sell","timestamp":1798286400012000,"localTimestamp":1798286400015000}
+{"type":"liquidation","symbol":"BTCUSDT","exchange":"binance-futures","price":83900,"amount":0.5,"side":"buy","timestamp":1798286400013000,"localTimestamp":1798286400016000}

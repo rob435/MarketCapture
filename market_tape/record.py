@@ -40,6 +40,23 @@ status write, so a second recorder on one root refuses to start rather than
 race this one's raw files; `market_tape pack` takes the same lock and finishes
 the raw segments only on a root no recorder holds.
 
+The raw journal stands ahead of all of it (`market_tape/raw.py`, config `[raw]`):
+the reader writes every frame it reads to disk as the venue sent it, and this
+process the rows its lanes hand the writer, so a full queue, a dead writer or a
+frame no normalizer takes costs the tape and not the record. An hour that lost
+frames on the way is rebuilt from the journal by this recorder once it is over,
+in a process of its own at the lowest priority, before `market_tape pack` may ship it.
+
+With `[connection] redundancy = 2` every topic rides two connections, one on
+each of two legs of shards that are opened, re-subscribed and re-connected at
+times apart, and to different addresses of the venue where its name has more
+than one. The journal keeps every frame of both; the writer merges them
+(`market_tape/merge.py`) into the tape one connection that never dropped would
+have left. The bytes, the budget and the bounds of the queue count both.
+`status.json` `redundancy` says how each leg does, how many topics have both
+connections up, one or none, and how many rows only one of the legs brought:
+what the other one's absence would have cost.
+
 Retention and the `_meta` writes have their own threads because
 `status.json` is this unit's heartbeat: the maintainer writes it every
 `status_interval_seconds`, a pass over a tape holding days of hours across
@@ -51,9 +68,12 @@ filesystem.
 Modules, under `market_tape/recorder/`: `queue.py` (the capture queue and
 what an item holds), `intake.py` (the reader process, its links, the intake
 thread), `shard.py` (one connection's lifetime, re-anchoring, resyncs),
+`links.py` (the two connections of a topic as one tape),
 `clocks.py` (`status.json` `clock` and `queue_wait`), `meter.py` (bytes per
 tier and feed), `budget.py` (shed and restore), `live.py` (the ticker
-stream's view of every symbol), and `core.py` (`Recorder`: universes,
+stream's view of every symbol), `books.py` (which topic a book row's gap is
+accounted to), `journal.py` (the recorder's end of the raw journal), `repair.py`
+(rebuilding the hours that lost frames), and `core.py` (`Recorder`: universes,
 writing, book resync, retention, maintenance, status). This module is the
 entry point (`python -m market_tape record`) and keeps every name the
 recorder has ever exported importable from here.
@@ -94,6 +114,7 @@ from market_tape.recorder.intake import (
     RemoteLink,
     spawn_reader,
 )
+from market_tape.recorder.journal import RecorderJournal
 from market_tape.recorder.live import (
     SAMPLE_SPACING_NS,
     LiveState,
@@ -116,10 +137,12 @@ from market_tape.recorder.queue import (
     QUEUE_TOPIC_BYTES,
     FrameQueue,
     Overrun,
+    Place,
     QueueItem,
     queue_item_bytes,
     received_ns_of,
 )
+from market_tape.recorder.repair import Repairs
 from market_tape.recorder.shard import (
     LIVE_MESSAGE_SPACING_SECONDS,
     REANCHOR_CHUNK,
@@ -156,6 +179,8 @@ __all__ = [
     "ReaderProcess",
     "RemoteLink",
     "spawn_reader",
+    "RecorderJournal",
+    "Repairs",
     "SAMPLE_SPACING_NS",
     "LiveState",
     "Sample",
@@ -173,6 +198,7 @@ __all__ = [
     "QUEUE_TOPIC_BYTES",
     "FrameQueue",
     "Overrun",
+    "Place",
     "QueueItem",
     "queue_item_bytes",
     "received_ns_of",

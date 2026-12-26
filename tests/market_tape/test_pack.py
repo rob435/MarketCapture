@@ -16,8 +16,9 @@ from pathlib import Path
 
 import pytest
 
-from market_tape import pack
-from market_tape.storage import lock_root, unlock_root
+from market_tape import pack, raw, verify
+from market_tape.load import ArchiveDir, RcloneRemote
+from market_tape.storage import lock_root, mark_repair, unlock_root
 from tests.market_tape import fake_rclone
 from tests.market_tape.test_tape_storage import cached_pages
 
@@ -762,3 +763,87 @@ def test_a_dry_run_names_the_shipped_hours_the_window_would_take(tmp_path: Path)
     assert "would prune bybit-linear 2026-09-02T08Z (shipped, over 1h ago)" in result.stdout
     assert "1 pending, 1 already shipped, 1 shipped hours past the window" in result.stdout
     assert (root / "2026-09-02" / "08" / "BTCUSDT" / "segment-000000.jsonl.zst").exists()
+
+
+def _journal(root: Path, day: str, hour: str, *payloads: bytes, launch: int = 1) -> Path:
+    """A closed raw journal file of that hour, as the reader leaves it."""
+
+    start_ns = int(_epoch(f"{day}T{hour}:00:00")) * 10**9
+    root.mkdir(parents=True, exist_ok=True)
+    journal = raw.Journal(root, stream="frames", run=raw.run_name(start_ns, launch), about={"venue": "bybit"})
+    journal.start()
+    for n, payload in enumerate(payloads):
+        event = raw.event(raw.FRAME, 1, start_ns + n, n, payload)
+        journal.put((event,), records=1, position=n, first_ns=start_ns + n, last_ns=start_ns + n)
+    journal.close("stopped", position=len(payloads))
+    return root / journal.closed[0]["path"]
+
+
+def test_the_raw_journal_ships_beside_its_hour_when_the_recorder_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tape = tmp_path / "tape"
+    row = {"kind": "public_trade", "symbol": "BTCUSDT", "local_receive_ts_ns": 1_788_253_200_000_000_000}
+    done = subprocess.run(["zstd", "-q", "-c"], input=json.dumps(row).encode() + b"\n", check=True, capture_output=True)
+    _segment(tape, "2026-09-01", "09", "BTCUSDT", 0, done.stdout)
+    _journal(tape, "2026-09-01", "09", b'{"n":1}', b'{"n":2}')
+    said = {"venue": "bybit", "raw": {"enabled": True, "ship": False}}
+    (tape / "status.json").write_text(json.dumps(said), encoding="utf-8")
+    remote = tmp_path / "remote" / REMOTE.split(":", 1)[1] / "2026" / "09" / "01"
+
+    kept = _run(tmp_path, *_single_tape(tmp_path), now="2026-09-01T10:10:00")
+    assert kept.returncode == 0, kept.stderr
+    assert sorted(path.name for path in remote.iterdir()) == ["2026-09-01T09Z.tar", "2026-09-01T09Z.tar.index.json"]
+
+    said["raw"]["ship"] = True
+    (tape / "status.json").write_text(json.dumps(said), encoding="utf-8")
+    dry = _run(tmp_path, *_single_tape(tmp_path), "--dry-run", now="2026-09-01T10:10:00")
+    assert "would pack bybit-linear 2026-09-01T09Z.raw -> " in dry.stdout and "1 pending" in dry.stdout
+    shipped = _run(tmp_path, *_single_tape(tmp_path), "--keep-hours", "0", now="2026-09-01T10:10:00")
+    assert shipped.returncode == 0, shipped.stderr
+    assert sorted(path.name for path in remote.iterdir()) == [
+        "2026-09-01T09Z.raw.tar", "2026-09-01T09Z.raw.tar.index.json", "2026-09-01T09Z.tar", "2026-09-01T09Z.tar.index.json",
+    ]
+    assert [row["name"] for row in _ledger(tmp_path)] == ["2026-09-01T09Z", "2026-09-01T09Z.raw"]
+    # The window took the hour's tape; the journal's local copy is the recorder's to prune.
+    assert not (tape / "2026-09-01").exists() and list((tape / "_raw").rglob("*.zst"))
+    # What the box holds reads back as the venue sent it, from a copy or over the wire, and audits clean.
+    shelf = ArchiveDir(remote.parents[2])
+    monkeypatch.setenv("RCLONE_BIN", str(_fake_rclone(tmp_path)))
+    monkeypatch.setenv("FAKE_REMOTE_DIR", str(tmp_path / "remote"))
+    monkeypatch.setenv("FAKE_RCLONE_LOG", str(tmp_path / "rclone.log"))
+    box = RcloneRemote(REMOTE, tmp_path / "cache")
+    assert box.hours() == shelf.hours() == ["2026-09-01T09"]
+    for source in (shelf, box):
+        assert [frame.payload for frame in raw.iter_frames(source, "2026-09-01T09", strict=True)] == [b'{"n":1}', b'{"n":2}']
+    audit = verify.audit_hour(shelf, "2026-09-01T09", rows=True)
+    assert {name for name, _, _ in audit.findings} == {"no_coverage"} and audit.files == 2
+    again = _run(tmp_path, *_single_tape(tmp_path), now="2026-09-01T10:10:00")
+    assert again.returncode == 0 and "shipped 0 archives" in again.stdout
+
+
+def test_an_hour_marked_for_repair_waits_on_a_held_root_and_an_unreadable_one_is_shipped_as_recorded(tmp_path: Path) -> None:
+    """The mark is the recorder's promise to rebuild the hour. On an idle root the
+    run keeps it; an hour that will not build ships as it was recorded."""
+
+    tape = tmp_path / "tape"
+    _segment(tape, "2026-09-01", "08", "BTCUSDT", 0)
+    _segment(tape, "2026-09-01", "09", "BTCUSDT", 0)
+    mark = mark_repair(tape, "2026-09-01", "09", "the capture queue overran")
+    _journal(tape, "2026-09-01", "09", b"{}")  # it does not say what its recorder was configured with
+    held = lock_root(tape)
+    assert held is not None
+    try:
+        waited = _run(tmp_path, *_single_tape(tmp_path), now="2026-09-01T10:10:00")
+    finally:
+        unlock_root(held)
+    assert waited.returncode == 0, waited.stderr
+    assert [row["name"] for row in _ledger(tmp_path)] == ["2026-09-01T08Z"] and mark.exists()
+
+    done = _run(tmp_path, *_single_tape(tmp_path), now="2026-09-01T10:10:00")
+    assert done.returncode == 0, done.stderr
+    assert "0 hour(s) rebuilt from the raw journal, 1 left as recorded" in done.stdout
+    assert [row["name"] for row in _ledger(tmp_path)] == ["2026-09-01T08Z", "2026-09-01T09Z"] and not mark.exists()
+    notes = [json.loads(line) for line in (tape / pack.SHIPPED_NAME).read_text(encoding="utf-8").splitlines()]
+    assert [note["name"] for note in notes] == ["2026-09-01T08Z", "2026-09-01T09Z"]
+    assert notes[0]["remote_path"] == f"{REMOTE}/2026/09/01/2026-09-01T08Z.tar"

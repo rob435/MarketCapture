@@ -9,6 +9,13 @@ stamps it, and hands the frames back through the events pipe. It parses no
 frame's JSON and knows no venue: the recorder names the URL and the keepalive
 message, and the recorder's writer normalizes what comes back.
 
+Every frame goes to the raw journal (`market_tape/raw.py`) in the pass that
+read it, when the recorder asked for one, whether or not the recorder has room
+for it: the frames a pass hands over are journalled as the events buffer's own
+bytes, one copy, and the ones it must hold as `HELD`. The journal's thread
+checksums, writes and syncs; the loop here only hands it blocks, and never
+waits on it.
+
 Why a process: the recorder's writer parses and serialises every frame under
 the interpreter lock, and a reader thread on that lock waited out the
 writer's turn before every read. On the capture host the lock's hand-offs
@@ -17,13 +24,18 @@ waited with them. This interpreter runs nothing but the reader.
 
 Commands, recorder to reader, one JSON object a line:
 
-- `{"op": "open", "link": N, "url": ..., "shard": I, "ping": text|null}`
+- `{"op": "journal", "root": ..., "run": ..., "about": {...}, "min_free_bytes": N}`:
+  journal from here on, before any link is opened.
+- `{"op": "open", "link": N, "url": ..., "shard": I, "ping": text|null}`, with
+  `avoid`, addresses to try only after every other the host resolves to (the
+  topic's other link's), and whatever else says what the link is for: the
+  journal keeps the whole of it.
 - `{"op": "send", "link": N, "text": ...}`
 - `{"op": "close", "link": N}`
 - `{"op": "stop"}`: close every link, hand back what they read, exit.
 
-End of file on the commands pipe is the recorder gone: the reader exits at
-once. SIGTERM and SIGINT are the recorder's to act on, and ignored here, so a
+End of file on the commands pipe is the recorder gone: the reader journals
+what it holds and exits at once. SIGTERM and SIGINT are the recorder's to act on, and ignored here, so a
 unit stop does not cut off frames the recorder is still owed.
 
 Events, reader to recorder: `EVENT` then `length` bytes of body.
@@ -44,6 +56,12 @@ Events, reader to recorder: `EVENT` then `length` bytes of body.
   `reads` is how many one stamp covers), and `dwell_max_ms`, the longest
   the kernel held a read's newest packet before the read (zero while the
   kernel stamps nothing).
+- `JOURNAL`: a JSON object, `closed` for each journal file finished and
+  `status` for the journal's account of itself, every `JOURNAL_STATUS_SECONDS`.
+
+`OPENED`, `FAILED` and `ENDED` carry the wall and monotonic clocks; `OPENED`'s
+body is the open as it was asked for and `address`, the one it reached; `ENDED`'s
+is what ended the link when the recorder did not ask.
 
 Stamps: each frame carries the wall clock and the monotonic clock of the
 read that completed it. On Linux every socket asks the kernel for its receive
@@ -74,7 +92,8 @@ import struct
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from pathlib import Path
 from typing import Any
 
 from websockets.client import ClientProtocol
@@ -82,6 +101,9 @@ from websockets.frames import Frame, Opcode
 from websockets.http11 import USER_AGENT
 from websockets.protocol import State
 from websockets.uri import parse_uri
+
+from market_tape import raw
+from market_tape.raw import DROPPED, ENDED, EVENT, FAILED, FRAME, HELD, JOURNAL, OPENED, PAIR, SENT, STATS, TAKEN
 
 #: One read's most; every read lands in the reader's one buffer of this size.
 READ_BUFFER_BYTES = 256 * 1024
@@ -125,12 +147,13 @@ CLOSE_TIMEOUT_SECONDS = 5.0
 HANDSHAKE_MAX_BYTES = 64 * 1024
 #: A link's `STATS` cadence, from its open.
 STATS_SECONDS = 10.0
+#: How often the journal's account of itself goes to the recorder, for `status.json`.
+JOURNAL_STATUS_SECONDS = 2.0
 
-#: `(length, kind, link, a, b)`: a frame's `a` and `b` are its wall and
-#: monotonic stamps; a drop's are the count and the newest dropped frame's
-#: wall stamp.
-EVENT = struct.Struct("<IBIqq")
-FRAME, OPENED, FAILED, DROPPED, ENDED, STATS = range(6)
+# `EVENT` is `(length, kind, link, a, b)`: a frame's `a` and `b` are its wall
+# and monotonic stamps; a drop's are the count and the newest dropped frame's
+# wall stamp. The layout and the kinds are the raw journal's.
+_JOURNAL_BLOCK_NS = int(raw.BLOCK_SECONDS * 1e9)
 
 #: What `STATS` carries of the kernel's `struct tcp_info`
 #: (include/uapi/linux/tcp.h), as (name, byte offset, format), all there
@@ -200,6 +223,9 @@ class Link:
         self.sock = sock
         self.shard = shard
         self.ping = ping
+        #: The open as it was asked for, and what ended the link unasked.
+        self.asked = ""
+        self.how = ""
         self.tls = tls
         self.incoming = incoming
         self.outgoing = outgoing
@@ -210,6 +236,8 @@ class Link:
         self.fragments: list[bytes] | None = None
         #: `(payload, wall_ns, mono_ns)` read and not yet handed to the recorder.
         self.pending: list[tuple[bytes, int, int]] = []
+        #: How many of `pending`, from its oldest, the journal has as `HELD`.
+        self.journalled = 0
         #: Bytes for the socket, after TLS.
         self.wire = bytearray()
         self.stamps = False
@@ -304,15 +332,16 @@ def tcp_info(sock: sockets.socket) -> dict[str, int]:
     }
 
 
-def connect_ipv4(host: str, port: int, remaining: Callable[[], float]) -> sockets.socket:
+def connect_ipv4(host: str, port: int, remaining: Callable[[], float], avoid: Collection[str] = ()) -> sockets.socket:
     """A TCP connection to `host` over IPv4 alone, each address given an even
     share of the time `remaining` leaves. A venue's stream host can answer
     AAAA records too (`stream.bybit.com` does), and `socket.create_connection`
     takes IPv6 first on a host holding a global IPv6 address, one address at a
     time with the whole timeout each: a black-holed IPv6 path spends the open's
-    deadline before IPv4 is tried."""
+    deadline before IPv4 is tried. The addresses in `avoid` come last."""
 
     addresses = [info[4] for info in sockets.getaddrinfo(host, port, sockets.AF_INET, sockets.SOCK_STREAM)]
+    addresses.sort(key=lambda address: address[0] in avoid)
     if not addresses:
         raise OSError(f"{host} resolved to no IPv4 address")
     last: OSError | None = None
@@ -336,6 +365,7 @@ def open_link(
     shard: Any = None,
     ping: str | None = None,
     timeout: float = CONNECT_TIMEOUT_SECONDS,
+    avoid: Collection[str] = (),
 ) -> Link:
     """Connect and complete TLS and the websocket handshake, blocking the
     caller's thread. No extensions are offered: permessage-deflate is
@@ -351,7 +381,7 @@ def open_link(
             raise TimeoutError(f"connecting to {uri.host} took over {timeout:g}s")
         return left
 
-    sock = connect_ipv4(uri.host, uri.port, remaining)
+    sock = connect_ipv4(uri.host, uri.port, remaining, avoid)
     try:
         sock.setsockopt(sockets.IPPROTO_TCP, sockets.TCP_NODELAY, 1)
         tls = incoming = outgoing = None
@@ -539,6 +569,21 @@ class Reader:
         #: a link's `pending`, recomputed by `_deliver`. A pass reads it where
         #: it would otherwise walk every link.
         self.holding = False
+        #: The raw journal, once the recorder asks for one.
+        self.journal: raw.Journal | None = None
+        #: Its next block: records not yet handed to it, in the pieces they came
+        #: in, their bytes and the frames among them, the wall stamps they span,
+        #: and the monotonic clock as the first was added.
+        self.block: list[bytes | bytearray] = []
+        self.block_bytes = 0
+        self.block_frames = 0
+        self.block_first_ns = 0
+        self.block_last_ns = 0
+        self.block_since_ns = 0
+        #: Frames handed over to the recorder or dropped, ahead of `block` and with it.
+        self.block_position = 0
+        self.position = 0
+        self.next_journal_status_ns = 0
 
     # ---------------------------------------------------------------- loop
 
@@ -551,6 +596,7 @@ class Reader:
                 time.sleep(QUEUE_RETRY_SECONDS)
         for link in list(self.links.values()):
             self._shut(link)
+        self._end_journal()
         self.selector.close()
         self.wake_read.close()
         self.wake_write.close()
@@ -564,6 +610,9 @@ class Reader:
         if self.out and not self.events_blocked:
             # Events held back for the next write wait no longer than it is due.
             due_ns = self.flushed_ns + _EVENTS_FLUSH_NS - time.monotonic_ns()
+            timeout = min(timeout, max(0.0, due_ns / 1e9))
+        if self.block:
+            due_ns = self.block_since_ns + _JOURNAL_BLOCK_NS - time.monotonic_ns()
             timeout = min(timeout, max(0.0, due_ns / 1e9))
         for data in self.selector.select(timeout):
             # A link first: nearly every event is one.
@@ -579,6 +628,8 @@ class Reader:
                 self._flush(link)
         now_ns = time.monotonic_ns()
         self._deliver(now_ns)
+        if self.journal is not None:
+            self._feed_journal(now_ns)
         self._flush_events(now_ns)
         if now_ns >= self.next_keepalive_ns:
             self.next_keepalive_ns = now_ns + int(KEEPALIVE_CHECK_SECONDS * 1e9)
@@ -630,6 +681,9 @@ class Reader:
                 self._close(link)
             self.cancelled |= self.opening
             return
+        if op == "journal":
+            self._start_journal(message)
+            return
         ident = int(message["link"])
         if op == "open":
             if self.stopping:
@@ -638,7 +692,7 @@ class Reader:
             self.opening.add(ident)
             threading.Thread(
                 target=self._open,
-                args=(ident, str(message["url"]), message.get("shard"), message.get("ping")),
+                args=(ident, message),
                 name=f"tape-reader-open-{ident}",
                 daemon=True,
             ).start()
@@ -652,13 +706,25 @@ class Reader:
             return
         if op == "send":
             if target is not None and target.open and not target.closing:
-                target.send(Opcode.TEXT, str(message["text"]).encode())
+                text = str(message["text"]).encode()
+                target.send(Opcode.TEXT, text)
+                self._journal_event(raw.event(SENT, ident, time.time_ns(), time.monotonic_ns(), text))
             return
         raise ValueError(f"unknown command {op!r}")
 
-    def _open(self, ident: int, url: str, shard: Any, ping: str | None) -> None:
+    def _open(self, ident: int, message: dict[str, Any]) -> None:
         try:
-            link: Link | None = open_link(url, ident=ident, shard=shard, ping=ping)
+            link: Link | None = open_link(
+                str(message["url"]),
+                ident=ident,
+                shard=message.get("shard"),
+                ping=message.get("ping"),
+                avoid=message.get("avoid") or (),
+            )
+            assert link is not None
+            asked = {name: value for name, value in message.items() if name not in ("op", "link")}
+            asked["address"] = link.sock.getpeername()[0]
+            link.asked = json.dumps(asked, separators=(",", ":"))
             why = ""
         except Exception as exc:  # a refused or timed-out connect is the recorder's reconnect
             link, why = None, str(exc) or type(exc).__name__
@@ -675,7 +741,7 @@ class Reader:
         for ident, link, why in arriving:
             self.opening.discard(ident)
             if link is None:
-                self._event(FAILED, ident, body=why.encode())
+                self._event(FAILED, ident, *self._clocks(), why.encode())
                 continue
             if ident in self.cancelled:
                 self.cancelled.discard(ident)
@@ -683,7 +749,10 @@ class Reader:
                 self._event(FAILED, ident, body=b"closed before it opened")
                 continue
             self.links[ident] = link
-            self._event(OPENED, ident)
+            wall_ns, mono_ns = self._clocks()
+            if self.journal is not None:
+                self.journal.links[ident] = (wall_ns, link.asked)
+            self._event(OPENED, ident, wall_ns, mono_ns, link.asked.encode())
             # Frames the handshake's last read carried past its headers, and
             # whatever else TLS or the kernel already holds.
             if link.plain:
@@ -897,10 +966,16 @@ class Reader:
         link.closing_since_ns = time.monotonic_ns()
         link.reading = False
 
+    @staticmethod
+    def _clocks() -> tuple[int, int]:
+        return time.time_ns(), time.monotonic_ns()
+
     def _event(self, kind: int, ident: int, a: int = 0, b: int = 0, body: bytes = b"") -> None:
-        self.out += EVENT.pack(len(body), kind, ident, a, b)
-        if body:
-            self.out += body
+        """Tell the recorder, and the journal at the same place among the frames."""
+
+        event = raw.event(kind, ident, a, b, body)
+        self.out += event
+        self._journal_event(event)
 
     def _deliver(self, mono_ns: int) -> None:
         """Encode held frames for the recorder in the order the host received
@@ -913,6 +988,10 @@ class Reader:
             self.holding = False
             return
         out = self.out
+        mark = len(out)
+        journal = self.journal
+        if journal is not None:
+            self._span(ready)
         pack = EVENT.pack
         limit = EVENTS_BUFFER_BYTES
         if len(ready) == 1:
@@ -959,11 +1038,18 @@ class Reader:
             else:
                 _payload, wall_ns, stamp_ns = pending[at]
                 heapq.heapreplace(heads, (stamp_ns, wall_ns, ident, index))
+        if journal is not None:
+            self._journal_frames(out[mark:], sum(taken), ready)
+        left = False
         for link, count in zip(ready, taken):
             if count == len(link.pending):
                 link.pending = []
-            elif count:
-                del link.pending[:count]
+            else:
+                left = True
+                if count:
+                    del link.pending[:count]
+        if left and journal is not None:
+            self._journal_held(ready)
         patience = mono_ns - int(QUEUE_PUT_TIMEOUT_SECONDS * 1e9)
         holding = False
         for link in ready:
@@ -978,9 +1064,12 @@ class Reader:
         dropped = len(link.pending)
         newest_ns = link.pending[-1][1]
         link.pending = []
+        link.journalled = 0
         link.fragments = None
         logging.error("shard %s overran the capture queue; reconnecting for fresh snapshots", link.shard)
         self._event(DROPPED, link.ident, dropped, newest_ns)
+        self.position += dropped
+        link.how = "the recorder had no room for its frames"
         self._close(link)
 
     def _flush_events(self, now_ns: int = 0) -> None:
@@ -1013,6 +1102,164 @@ class Reader:
         self.events_blocked = False
         self.flushed_ns = now_ns or time.monotonic_ns()
 
+    # ------------------------------------------------------------- journal
+
+    def _start_journal(self, message: dict[str, Any]) -> None:
+        journal = raw.Journal(
+            Path(str(message["root"])),
+            stream=raw.FRAMES_STREAM,
+            run=str(message["run"]),
+            about=message.get("about"),
+            min_free_bytes=int(message.get("min_free_bytes") or 0),
+        )
+        journal.start()
+        self.journal = journal
+
+    def _span(self, ready: list[Link]) -> None:
+        """Widen the block over the frames about to join it, handing over the
+        one before first when they turn the hour. A link's stamps never step
+        back, so its first and last held frames are its span."""
+
+        if len(ready) == 1:
+            pending = ready[0].pending
+            first, last = pending[0][1], pending[-1][1]
+        else:
+            first = min([link.pending[0][1] for link in ready])
+            last = max([link.pending[-1][1] for link in ready])
+        if self.block and last // raw.HOUR_NS > self.block_last_ns // raw.HOUR_NS:
+            self._hand_block()
+        if not self.block:
+            self._begin_block(first, last)
+        else:
+            if first < self.block_first_ns:
+                self.block_first_ns = first
+            if last > self.block_last_ns:
+                self.block_last_ns = last
+
+    def _begin_block(self, first_ns: int, last_ns: int) -> None:
+        self.block_first_ns, self.block_last_ns = first_ns, last_ns
+        self.block_since_ns = time.monotonic_ns()
+        self.block_position = self.position
+
+    def _journal_event(self, event: bytes) -> None:
+        if self.journal is None:
+            return
+        if not self.block:
+            now_ns = time.time_ns()
+            self._begin_block(now_ns, now_ns)
+        self._add_to_block(event)
+
+    def _add_to_block(self, records: bytes | bytearray) -> None:
+        self.block.append(records)
+        self.block_bytes += len(records)
+
+    def _journal_frames(self, events: bytearray, count: int, ready: list[Link]) -> None:
+        """What a pass handed the recorder, as it handed it: the events buffer's
+        own bytes, but for frames the journal already has as `HELD`, whose
+        handing over is a `TAKEN`."""
+
+        self.position += count
+        if not any([link.journalled for link in ready]):
+            if count:
+                self._add_to_block(events)
+                self.block_frames += count
+            return
+        links = {link.ident: link for link in ready}
+        pairs: list[list[int]] = []
+        at = 0
+        while at < len(events):
+            length, _, ident, _, _ = EVENT.unpack_from(events, at)
+            end = at + EVENT.size + length
+            link = links[ident]
+            if link.journalled:
+                link.journalled -= 1
+                if pairs and pairs[-1][0] == ident:
+                    pairs[-1][1] += 1
+                else:
+                    pairs.append([ident, 1])
+            else:
+                self._journal_taken(pairs)
+                self._add_to_block(events[at:end])
+                self.block_frames += 1
+            at = end
+        self._journal_taken(pairs)
+
+    def _journal_taken(self, pairs: list[list[int]]) -> None:
+        if pairs:
+            self._add_to_block(raw.event(TAKEN, body=b"".join([PAIR.pack(*pair) for pair in pairs])))
+            pairs.clear()
+
+    def _journal_held(self, ready: list[Link]) -> None:
+        """The frames the recorder has no room for yet, journalled now: they do
+        not wait for it. Merged across links as `_deliver` merges, each link's own
+        order kept: its monotonic stamps are two clock readings apart from its
+        wall ones, and can jitter behind each other."""
+
+        held = [
+            [(mono_ns, wall_ns, link.ident, payload) for payload, wall_ns, mono_ns in link.pending[link.journalled :]]
+            for link in ready
+        ]
+        for mono_ns, wall_ns, ident, payload in heapq.merge(*held, key=lambda frame: frame[:3]):
+            self._add_to_block(raw.event(HELD, ident, wall_ns, mono_ns, payload))
+        self.block_frames += sum(map(len, held))
+        for link in ready:
+            link.journalled = len(link.pending)
+
+    def _hand_block(self) -> None:
+        journal = self.journal
+        assert journal is not None
+        journal.put(
+            self.block,
+            records=self.block_frames,
+            position=self.block_position,
+            first_ns=self.block_first_ns,
+            last_ns=self.block_last_ns,
+        )
+        self.block = []
+        self.block_bytes = self.block_frames = 0
+
+    def _feed_journal(self, now_ns: int) -> None:
+        """Hand the block over when it is due, and tell the recorder of files finished."""
+
+        if self.block and (now_ns - self.block_since_ns >= _JOURNAL_BLOCK_NS or self.block_bytes >= raw.BLOCK_BYTES):
+            self._hand_block()
+        journal = self.journal
+        assert journal is not None
+        if journal.closed or now_ns >= self.next_journal_status_ns:
+            self.next_journal_status_ns = now_ns + int(JOURNAL_STATUS_SECONDS * 1e9)
+            self._tell_of_journal()
+
+    def _tell_of_journal(self) -> None:
+        journal = self.journal
+        assert journal is not None
+        closed = []
+        while journal.closed:
+            closed.append(journal.closed.popleft())
+        body = json.dumps({"closed": closed, "status": journal.status()}, separators=(",", ":")).encode()
+        # The recorder's alone: the journal does not journal itself.
+        self.out += raw.event(JOURNAL, body=body)
+
+    def _end_journal(self) -> None:
+        """Every frame read is journalled by now, or here if the loop ended
+        between a read and its delivery; the files are closed, and a recorder
+        still there is told so."""
+
+        journal = self.journal
+        if journal is None:
+            return
+        holding = [link for link in self.links.values() if len(link.pending) > link.journalled]
+        if holding:
+            self._span(holding)
+            self._journal_held(holding)
+        if self.block:
+            self._hand_block()
+        journal.close("the recorder is gone" if self.orphaned else "stopped", position=self.position)
+        if self.orphaned:
+            return
+        self._tell_of_journal()
+        os.set_blocking(self.events, True)
+        self._flush_events()
+
     # --------------------------------------------------------- housekeeping
 
     def _keepalive(self, now_ns: int) -> None:
@@ -1028,6 +1275,7 @@ class Reader:
                 logging.warning(
                     "shard %s received no data or pong in %.0fs; reconnecting", link.shard, SILENCE_SECONDS
                 )
+                link.how = f"no data or pong in {SILENCE_SECONDS:.0f}s"
                 self._close(link)
             elif now_ns >= link.next_ping_ns:
                 # The venue's own heartbeat where it has one: Bybit drops a
@@ -1062,7 +1310,9 @@ class Reader:
         for ident, link in list(self.links.items()):
             if not link.open and not link.pending:
                 del self.links[ident]
-                self._event(ENDED, ident)
+                if self.journal is not None:
+                    self.journal.links.pop(ident, None)
+                self._event(ENDED, ident, *self._clocks(), link.how.encode())
         self.shut = any(not link.open for link in self.links.values())
 
     def _register(self) -> None:
@@ -1106,6 +1356,7 @@ class Reader:
 
     @staticmethod
     def _say(link: Link, what: str) -> None:
+        link.how = link.how or what
         logging.warning("shard %s %s", link.shard, what)
 
     def _ended(self, link: Link, how: str) -> None:

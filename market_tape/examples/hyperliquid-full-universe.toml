@@ -1,0 +1,25 @@
+# Everything Hyperliquid publishes on its own dex: 177 coins on 2026-12-26,
+# four topics each, 708 of the 1000 subscriptions the venue allows an IP. At
+# one subscription a message a connection of 150 takes 18 s to subscribe.
+schema = 1
+
+[venue]
+name = "hyperliquid"
+market = "perp"
+
+[storage]
+root = "/data/market-tape/hyperliquid"
+retention_days = 30
+max_disk_gb = 200
+min_free_disk_gb = 20
+
+[connection]
+topics_per_connection = 150    # five connections of the ten allowed
+
+[snapshots]
+cadence = "hour"
+
+[[tier]]
+name = "perps"
+feeds = ["book:20", "book:1", "trades", "ticker"]
+universe = { kind = "listed", quote = "USDC" }

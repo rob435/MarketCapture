@@ -6,6 +6,10 @@ Layout under the root:
 <day>/<HH>/<SYMBOL>/segment-NNNNNN.jsonl.zst   one symbol, one UTC hour (rolled at the size cap)
 <day>/<HH>/_meta/instruments-<stamp>.json.zst  the venue's instrument table, as of that moment
 <day>/<HH>/_meta/tickers-<stamp>.json.zst      the venue's ticker table, as of that moment
+<day>/<HH>/_meta/repair.pending                the hour is to be rebuilt from the raw journal, and does not pack until it is
+_raw/<day>/<HH>/*.lmrj.zst                     the raw journal (`market_tape/raw.py`)
+.rebuild/                                      an hour being rebuilt (`market_tape/renormalize.py`); nothing in it is tape
+shipped.jsonl                                  a line per hour `market_tape pack` has shipped
 manifest.jsonl                                 a receipt per file the root holds, a row per deletion (`Manifest`)
 status.json                                    the recorder's own health, rewritten on a timer
 .recorder.lock                                 whoever holds it owns the raw files under this root
@@ -13,7 +17,9 @@ status.json                                    the recorder's own health, rewrit
 
 An hour's segment is written as `.jsonl.partial`, renamed to `.jsonl` when it
 closes, and compressed to `.jsonl.zst` by a background thread that verifies the
-archive before deleting the raw file. A restart finishes whatever was open.
+archive before deleting the raw file. A restart finishes whatever was open. The
+raw journal's files go the same way, `.lmrj.partial`, `.lmrj`, `.lmrj.zst`; an
+hour a killed recorder left open and the journal holds is marked for repair.
 
 Durability of the open segment (the recovery point objective): rows are fsynced
 every `fsync_every` records per symbol, so a power loss can lose up to
@@ -49,11 +55,12 @@ import tempfile
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Container, Iterable, Mapping
+from typing import Any, Container, Iterable, Mapping, Sequence
 
+from market_tape import raw as journal
 from market_tape.jsonfast import dumps_line
 from market_tape.schema import SNAPSHOT_INSTRUMENTS, SNAPSHOT_TICKERS, snapshot_payload
 
@@ -62,9 +69,9 @@ from market_tape.schema import SNAPSHOT_INSTRUMENTS, SNAPSHOT_TICKERS, snapshot_
 META_DIRECTORY = "_meta"
 
 #: Receipt kinds in `manifest.jsonl` that name a file the tape still holds.
-FILE_RECEIPT_KINDS = ("segment_compressed", "snapshot_compressed", "coverage_compressed", "segment_blocks")
+FILE_RECEIPT_KINDS = ("segment_compressed", "snapshot_compressed", "coverage_compressed", "segment_blocks", "raw_compressed")
 #: Row kinds in `manifest.jsonl` that say a receipted file has left the root.
-DELETION_KINDS = ("segment_deleted", "snapshot_deleted")
+DELETION_KINDS = ("segment_deleted", "snapshot_deleted", "raw_deleted")
 #: A retention pass rewrites the manifest as its live receipts once the file is
 #: past this and past twice what the last rewrite left, so it holds at most
 #: about twice the receipts of what the root holds.
@@ -74,6 +81,14 @@ MANIFEST_COMPACT_BYTES = 4 * 1024 * 1024
 #: run; `market_tape pack` takes it to finish the raw segments of a root no
 #: recorder is running on.
 ROOT_LOCK_NAME = ".recorder.lock"
+
+#: Under an hour's `_meta`: the hour is to be rebuilt from the raw journal. No
+#: `.zst`, so an hour that holds it is not finished to `market_tape pack`.
+REPAIR_MARK = "repair.pending"
+#: Where an hour is rebuilt, beside the days: no walk of the tape goes in.
+REBUILD_DIRECTORY = ".rebuild"
+#: How long a start waits for a journal file whose writer is still closing it.
+JOURNAL_WRITER_SECONDS = 30.0
 
 #: How far past `min_free_bytes` a pass driven by free space keeps deleting,
 #: as a fraction of that floor. `writable()` lets the writer run again the
@@ -192,6 +207,66 @@ class ClosedSegment:
     records: int
     first_receive_ns: int
     last_receive_ns: int
+    #: What the receipt states beside these; a journal file's names its `kind`.
+    receipt: Mapping[str, Any] = field(default_factory=dict)
+
+
+def journal_segment(root: Path, path: Path, totals: Mapping[str, Any]) -> ClosedSegment:
+    """A closed raw journal file as the compressor takes it, with what its
+    writer or `raw.summarize` counted in it."""
+
+    name = journal.parse_name(path.name)
+    assert name is not None, path
+    day, hour = path.relative_to(root).parts[1:3]
+    receipt = {
+        "kind": "raw_compressed",
+        "stream": name.stream,
+        "run": journal.run_name(name.started_ns, name.launch),
+        "blocks": totals["blocks"],
+        "lost_records": totals["lost_records"],
+        "bytes": totals["bytes"],
+    }
+    return ClosedSegment(
+        path, journal.DIRECTORY, day, hour, totals["records"], totals["first_receive_ns"], totals["last_receive_ns"], receipt
+    )
+
+
+def mark_repair(root: Path, day: str, hour: str, why: str, recorder: Mapping[str, Any] | None = None) -> Path:
+    """Mark an hour to be rebuilt from the raw journal: it does not pack until
+    the mark is gone. `recorder` is a killed recorder's own account of the hour
+    (`market_tape/recorder/journal.py`), which no coverage record carries."""
+
+    path = root / day / hour / META_DIRECTORY / REPAIR_MARK
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mark = read_repair_mark(path) or {"marked_at_ns": time.time_ns()}
+    reasons = mark.setdefault("why", [])
+    if why not in reasons:
+        reasons.append(why)
+    if recorder is not None:
+        mark.setdefault("recorders", []).append(dict(recorder))
+    atomic_json(path, mark)
+    adopt_owner(path)
+    return path
+
+
+def read_repair_mark(path: Path) -> dict[str, Any] | None:
+    """What an hour's mark says; None without one. One that cannot be read still marks its hour."""
+
+    try:
+        mark = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        mark = None
+    return mark if isinstance(mark, dict) else {"why": ["the mark cannot be read"]}
+
+
+def repair_marks(root: Path) -> list[tuple[str, str]]:
+    """The hours marked for repair, `(day, hour)`, oldest first."""
+
+    return sorted(
+        (path.parts[-4], path.parts[-3]) for path in root.glob(f"[0-9]*-*-*/[0-9][0-9]/{META_DIRECTORY}/{REPAIR_MARK}")
+    )
 
 
 def segment_identity(path: Path, root: Path) -> tuple[str, str, str]:
@@ -211,7 +286,35 @@ class SegmentWriter:
         self.buffer_bytes = buffer_bytes
         self.active: dict[str, ActiveSegment] = {}
 
-    def append(self, row: Mapping[str, Any]) -> list[ClosedSegment]:
+    def append(self, row: Mapping[str, Any]) -> Sequence[ClosedSegment]:
+        """Write one row to its symbol's segment of its hour; the segments that closed.
+
+        Nearly every row goes the short way: its symbol's segment is open, holds
+        its hour, has room, owes no sync, and the row is not behind the one
+        before it. `_append` is every other case, and the rule for each."""
+
+        segment = self.active.get(row.get("symbol"))  # type: ignore[arg-type]  # a row without one is in no segment
+        received_ns = row.get("local_receive_ts_ns")
+        if (
+            segment is None
+            or type(received_ns) is not int
+            or not segment.last_receive_ns <= received_ns < segment.hour_end_ns
+            or segment.unsynced + 1 >= self.fsync_every
+        ):
+            return self._append(row)
+        payload = dumps_line(row)
+        size = segment.bytes_written + len(payload)
+        if size > self.max_bytes:
+            return self._append(row)
+        if segment.handle.write(payload) != len(payload):
+            raise OSError("short tape write")
+        segment.bytes_written = size
+        segment.records += 1
+        segment.last_receive_ns = received_ns
+        segment.unsynced += 1
+        return ()
+
+    def _append(self, row: Mapping[str, Any]) -> list[ClosedSegment]:
         received_ns = int(row.get("local_receive_ts_ns") or 0)
         symbol = str(row.get("symbol") or "").upper()
         if received_ns <= 0:
@@ -321,10 +424,12 @@ class SegmentWriter:
 
     def _close(self, symbol: str) -> ClosedSegment:
         segment = self.active[symbol]
-        # A close whose rename failed is retried from the rename.
+        # A close whose rename failed is retried from the rename: the segment
+        # holds no hour any more, so its symbol's next row comes through here.
         if not segment.handle.closed:
             self._sync(segment)
             segment.handle.close()
+            segment.hour_end_ns = segment.hour_start_ns
         final = segment.path.with_suffix("")
         os.replace(segment.path, final)
         del self.active[symbol]
@@ -512,6 +617,29 @@ def read_receipts(path: Path, kinds: Iterable[str] = FILE_RECEIPT_KINDS) -> dict
     return rows
 
 
+def is_raw_journal(name: str) -> bool:
+    """A raw journal file no compression has taken, closed or not."""
+
+    found = journal.parse_name(name)
+    return found is not None and found.state != ".zst"
+
+
+def recover_journal(path: Path, root: Path) -> ClosedSegment | None:
+    """A raw journal file a run left behind, closed and counted; None for one
+    that holds nothing. `BlockingIOError` while its writer is alive."""
+
+    final: Path | None = path
+    if path.name.endswith(".partial"):
+        try:
+            final = journal.finish_partial(path)
+        except FileNotFoundError:
+            final = path.with_suffix("")  # its writer closed it after the walk
+    if final is None:
+        return None
+    with final.open("rb") as handle:
+        return journal_segment(root, final, journal.summarize(journal.iter_blocks(handle.read)))
+
+
 def inspect_jsonl(path: Path, root: Path) -> ClosedSegment | None:
     records = 0
     first = 0
@@ -635,8 +763,28 @@ def zstd_compress(source: Path, output: Path, *, timeout: float = ZSTD_TIMEOUT_S
     return hasher.hexdigest()
 
 
+def segment_receipt(segment: ClosedSegment, root: Path, output: Path, digest: str) -> dict[str, Any]:
+    """The manifest row of `segment` compressed to `output`."""
+
+    return {
+        "kind": "segment_compressed",
+        "recorded_at_ns": time.time_ns(),
+        "path": str(output.relative_to(root)),
+        "symbol": segment.symbol,
+        "day": segment.day,
+        "hour": segment.hour,
+        "records": segment.records,
+        "first_receive_ns": segment.first_receive_ns,
+        "last_receive_ns": segment.last_receive_ns,
+        "compressed_bytes": output.stat().st_size,
+        "sha256": digest,
+        **segment.receipt,
+    }
+
+
 class Compressor:
-    """Compresses closed segments on its own thread and says how it is doing.
+    """Compresses closed segments, and the raw journal's closed files, on its
+    own thread and says how it is doing.
 
     A segment that fails to compress is left as `.jsonl` for the next start's
     recovery, counted on `failed`, and named in `last_error`; the thread goes
@@ -799,15 +947,19 @@ class Compressor:
         """Drop torn compressions, close partials, and name every raw segment.
 
         Called before anything writes under the root, so a partial it finds is
-        a crashed run's, never this run's open segment. Reading what it names
-        is `_recover`'s, on this compressor's thread: a stop leaves every open
+        a crashed run's, never this run's open segment. An hour one was open in
+        lost what its writer had not flushed, and is marked for repair when the
+        raw journal holds it. Reading what this names is `_recover`'s, on this compressor's thread: a stop leaves every open
         segment raw, and reading gigabytes of them here held the recorder's
         start."""
 
         temporaries: list[Path] = []
         partials: list[Path] = []
         raw: list[Path] = []
-        for directory, _, names in os.walk(self.root):
+        journals: list[Path] = []
+        for directory, children, names in os.walk(self.root):
+            if REBUILD_DIRECTORY in children:
+                children.remove(REBUILD_DIRECTORY)
             for name in names:
                 path = Path(directory) / name
                 if name.endswith(".zst.tmp"):
@@ -816,8 +968,13 @@ class Compressor:
                     partials.append(path)
                 elif name.startswith("segment-") and name.endswith(".jsonl"):
                     raw.append(path)
+                elif is_raw_journal(name):
+                    journals.append(path)
         for temporary in temporaries:
             temporary.unlink(missing_ok=True)
+        for day, hour in sorted({partial.relative_to(self.root).parts[:2] for partial in partials}):
+            if (self.root / journal.DIRECTORY / day / hour).is_dir():
+                mark_repair(self.root, day, hour, "the recorder was killed with the hour's segments open")
         for partial in partials:
             truncate_partial_line(partial)
             if partial.stat().st_size == 0:
@@ -826,15 +983,29 @@ class Compressor:
             final = partial.with_suffix("")
             os.replace(partial, final)
             raw.append(final)
-        return sorted(set(raw))
+        return sorted(set(raw)) + sorted(journals)
 
     def _recover(self) -> None:
-        """Queue every raw segment the walk named, with its receipt."""
+        """Queue every raw segment and journal file the walk named, with its
+        receipt. A journal file whose writer still holds it (a killed recorder's
+        reader, closing it) goes to the back until the writer is gone."""
 
+        patience = time.monotonic() + JOURNAL_WRITER_SECONDS
         while self._recovering and not self._halt:
             path = self._recovering[0]
             try:
-                segment = inspect_jsonl(path, self.root)
+                if is_raw_journal(path.name):
+                    segment = recover_journal(path, self.root)
+                else:
+                    segment = inspect_jsonl(path, self.root)
+            except BlockingIOError:
+                if time.monotonic() >= patience:
+                    logging.warning("leaving a raw journal file its writer still holds: %s", path)
+                    self._recovering.pop(0)
+                    continue
+                self._recovering.append(self._recovering.pop(0))
+                time.sleep(0.1)
+                continue
             except ValueError:
                 logging.warning("leaving an unrecognised capture file alone: %s", path)
                 segment = None
@@ -901,21 +1072,7 @@ class Compressor:
         # undoes leaves a raw segment beside its archive, which the next start
         # compresses and receipts again.
         segment.path.unlink(missing_ok=True)
-        self.manifest.append(
-            {
-                "kind": "segment_compressed",
-                "recorded_at_ns": time.time_ns(),
-                "path": str(output.relative_to(self.root)),
-                "symbol": segment.symbol,
-                "day": segment.day,
-                "hour": segment.hour,
-                "records": segment.records,
-                "first_receive_ns": segment.first_receive_ns,
-                "last_receive_ns": segment.last_receive_ns,
-                "compressed_bytes": output.stat().st_size,
-                "sha256": digest,
-            }
-        )
+        self.manifest.append(segment_receipt(segment, self.root, output, digest))
 
     def close(self, timeout: float = COMPRESSOR_STOP_TIMEOUT_SECONDS, *, drain: bool = True) -> None:
         """Stop. Drained, the queue and the deferred FIFO go first; undrained,
@@ -959,14 +1116,28 @@ class Compressor:
 class Retention:
     """Every byte the tape holds has an owner here: the compressed archives and
     the closed raw segments a compressor did not take, under one age rule and
-    one pressure rule."""
+    one pressure rule; and the raw journal's closed files, under both, a
+    window and a size of their own, and first in line whenever room is short."""
 
-    def __init__(self, root: Path, manifest: Manifest, retention_days: int, max_bytes: int, min_free_bytes: int) -> None:
+    def __init__(
+        self,
+        root: Path,
+        manifest: Manifest,
+        retention_days: int,
+        max_bytes: int,
+        min_free_bytes: int,
+        *,
+        journal_keep_hours: float | None = None,
+        journal_max_bytes: int | None = None,
+    ) -> None:
         self.root = root
         self.manifest = manifest
         self.retention_days = retention_days
         self.max_bytes = max_bytes
         self.min_free_bytes = min_free_bytes
+        #: The raw journal's own limits; None leaves it to the tape's.
+        self.journal_keep_hours = journal_keep_hours
+        self.journal_max_bytes = journal_max_bytes
         #: Bytes the last pass unlinked. A successor pass credits them: the
         #: kernel's statvfs need not show a deleted file's blocks yet.
         self.last_freed_bytes = 0
@@ -977,9 +1148,9 @@ class Retention:
         """Every file a pass may delete, and whether it is still raw.
 
         The raw half is what a stopped or backed-up compressor leaves: without
-        it those bytes answer to no limit at all. The writer's open segment
-        (`.jsonl.partial`) and a compression in flight (`.tmp`) are somebody
-        else's.
+        it those bytes answer to no limit at all. The open files (`.partial`),
+        a compression in flight (`.tmp`) and an hour being rebuilt are
+        somebody else's.
         """
 
         found: list[tuple[Path, bool]] = []
@@ -994,16 +1165,33 @@ class Retention:
                 continue
             for entry in entries:
                 name = entry.name
+                if name == REBUILD_DIRECTORY:
+                    continue
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(Path(entry.path))
                 if name.endswith(".zst"):
                     found.append((Path(entry.path), False))
-                elif name.startswith("segment-") and name.endswith(".jsonl"):
+                elif (name.startswith("segment-") and name.endswith(".jsonl")) or (
+                    name.endswith(journal.SUFFIX) and journal.parse_name(name) is not None
+                ):
                     found.append((Path(entry.path), True))
         return found
 
+    def _journal_expired(self, relative: Path, now: float) -> bool:
+        """Whether a journal file's hour ended more than `journal_keep_hours` ago."""
+
+        if self.journal_keep_hours is None:
+            return False
+        day, hour = relative.parts[1:3]
+        ended = datetime.fromisoformat(f"{day}T{hour}:00:00+00:00").timestamp() + 3_600
+        return now >= ended + self.journal_keep_hours * 3_600
+
     def prune(self, now: float | None = None, *, free_credit: int = 0) -> list[Path]:
         """Delete what is expired, then what the disk has no room for.
+
+        The raw journal goes first: past its own window or size whatever the
+        disk holds, and for room before any tape, oldest first. It is the
+        tape's source for a rebuild and no substitute for it.
 
         Archives and closed raw segments are one list, oldest mtime first, under
         the same two rules: a recorder that is stopped, or a compressor that
@@ -1058,8 +1246,10 @@ class Retention:
                 self.last_unstatable,
                 first_unstatable,
             )
-        files = sorted(found, key=lambda item: (item[0], item[1]))
+        journals = self.root / journal.DIRECTORY
+        files = sorted(found, key=lambda item: (not item[2].is_relative_to(journals), item[0], item[1]))
         total = sum(item[3] for item in files)
+        journal_total = sum(item[3] for item in files if item[2].is_relative_to(journals))
         free = shutil.disk_usage(self.root).free + free_credit
         cutoff = now - self.retention_days * 86_400
         deleted: list[Path] = []
@@ -1067,11 +1257,14 @@ class Retention:
             # A venue table snapshot is the point-in-time reference for every
             # hour after it and weighs kilobytes: it goes with age, never for room.
             snapshot = path.parent.name == META_DIRECTORY
-            expired = mtime < cutoff
+            relative = path.relative_to(self.root)
+            journalled = relative.parts[0] == journal.DIRECTORY
+            expired = mtime < cutoff or (journalled and self._journal_expired(relative, now))
             pressured = total > self.max_bytes or free < free_target
+            if journalled and self.journal_max_bytes is not None and journal_total > self.journal_max_bytes:
+                pressured = True
             if not expired and not (pressured and not snapshot):
                 continue
-            relative = path.relative_to(self.root)
             try:
                 path.unlink()
             except FileNotFoundError:
@@ -1079,13 +1272,15 @@ class Retention:
                 # a file it took between this pass's stat and this unlink is
                 # not this pass's room, and it must not end the pass.
                 total -= size
+                journal_total -= size if journalled else 0
                 continue
             total -= size
+            journal_total -= size if journalled else 0
             free += size
             self.last_freed_bytes += size
             deleted.append(relative)
             receipt: dict[str, Any] = {
-                "kind": "snapshot_deleted" if snapshot else "segment_deleted",
+                "kind": "raw_deleted" if journalled else "snapshot_deleted" if snapshot else "segment_deleted",
                 "recorded_at_ns": time.time_ns(),
                 "path": str(relative),
                 "reason": "age" if expired else "disk_limit",
@@ -1287,7 +1482,7 @@ def remove_empty_directories(root: Path) -> None:
     first: str | None = None
     for directory, _, _ in os.walk(root, topdown=False):
         path = Path(directory)
-        if path == root:
+        if path == root or path.relative_to(root).parts[0] == REBUILD_DIRECTORY:
             continue
         try:
             path.rmdir()

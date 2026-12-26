@@ -14,7 +14,11 @@ quality     SOURCE --hours FROM[..TO] [...]      per hour, symbol and feed: rows
 blocks      SOURCE --hours FROM[..TO] --out ROOT  the hours as block files (segment-*.lmtb) under a new root
 index       PATH.lmtb [--blocks]                  a block file's index: kinds, groups, spans, bytes
 verify      SOURCE --hours FROM[..TO] [--rows]    every file against its receipt: digest, rows, order (see `verify --help`)
+raw         SOURCE --hour H [--link N] [--events] the venue's own frames of an hour as JSON lines (see `raw --help`)
+renormalize SOURCE --hours FROM[..TO] [--out ROOT] rebuild hours of tape from the raw journal (see `renormalize --help`)
 tardis      SOURCE --days FROM[..TO] --out ROOT   the days as Tardis-shaped day files (see `tardis --help`)
+tardis-meta SOURCE --out ROOT [--seed FILE --seed-at T]   Tardis's instruments and exchange answers, carried on from our own tables (see `tardis-meta --help`)
+parity      OURS THEIRS --exchange E --days FROM[..TO]    our day files against Tardis's of the same days (see `parity --help`)
 metrics     --status [REALM=]PATH ... --state-dir DIR   one sample of each recorder's status to disk and the metrics sink
 ```
 
@@ -55,7 +59,11 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("pack", help="pack finished hours and upload them", add_help=False)
     commands.add_parser("fetch", help="range-read a plan's symbol-hours from the storage box", add_help=False)
     commands.add_parser("verify", help="audit the files of hours against their receipts", add_help=False)
+    commands.add_parser("raw", help="print the raw journal's frames of one hour", add_help=False)
+    commands.add_parser("renormalize", help="rebuild hours of tape from the raw journal", add_help=False)
     commands.add_parser("tardis", help="export days as Tardis-shaped day files", add_help=False)
+    commands.add_parser("tardis-meta", help="Tardis's instruments and exchange answers, carried on from our own tables", add_help=False)
+    commands.add_parser("parity", help="our day files against Tardis's of the same days", add_help=False)
     commands.add_parser("metrics", help="sample each recorder's status once, to disk and the metrics sink", add_help=False)
 
     def source_arguments(command: argparse.ArgumentParser) -> None:
@@ -133,8 +141,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if argv is None:
         argv = sys.argv[1:]
-    if argv and argv[0] in ("pack", "fetch", "metrics", "tardis", "verify"):
-        return int(importlib.import_module(f"market_tape.{argv[0]}").main(argv[1:]))
+    if argv and argv[0] in ("pack", "fetch", "metrics", "parity", "raw", "renormalize", "tardis", "tardis-meta", "verify"):
+        return int(importlib.import_module(f"market_tape.{argv[0].replace('-', '_')}").main(argv[1:]))
     args = parser.parse_args(argv)
 
     if args.command == "index":
@@ -180,6 +188,11 @@ def main(argv: list[str] | None = None) -> int:
         for tier in config.tiers:
             print(f"tier {tier.name}: universe={tier.universe.kind} feeds={' '.join(feed.text for feed in tier.feeds)}")
         print(f"venue={config.venue.name} market={config.venue.market} ws={adapter.ws_url} rest={adapter.rest_url}")
+        journal = config.raw
+        if journal.enabled:
+            print(f"raw journal: keep_hours={journal.keep_hours:g} max_gb={journal.max_gb:g} ship={journal.ship}")
+        else:
+            print("raw journal: off; an hour that loses frames stays as it is")
         print(f"root={config.storage.root} snapshots={config.snapshot_cadence} topics_per_connection={config.topics_per_connection}")
         return 0
 

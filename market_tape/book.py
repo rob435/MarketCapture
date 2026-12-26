@@ -20,7 +20,7 @@ What chaining means is the venue's own rule (`market_tape.registry`, `book_chain
   cover and may itself be a little stale. Diffs that arrive while the book has
   no snapshot are held; when a snapshot lands, the held diffs older than its
   `lastUpdateId` are dropped, the first one kept must span that id
-  (`U <= lastUpdateId <= u`), and every diff after it must name the last one
+  (`U <= lastUpdateId <= u`) or follow it (`pu == lastUpdateId`), and every diff after it must name the last one
   applied as its own predecessor (`pu`). A snapshot too stale to meet the held
   diffs leaves the book bad and the diffs held for the next snapshot. A
   snapshot newer than every diff held leaves the book good and waiting: the
@@ -37,8 +37,8 @@ What chaining means is the venue's own rule (`market_tape.registry`, `book_chain
 
   An hour replayed alone opens with diffs and no snapshot: the recorder's
   lane takes the hour's snapshots at 50 a minute, ~11 minutes for a full
-  universe, so `HELD_DELTAS` holds 20 minutes of 100 ms diffs. Held and
-  recent diffs are kept packed (`_Diff`): a book holding all 12,000 measures
+  universe, so `HELD_DELTAS` holds 20 minutes of diffs at 40 a second. Held and
+  recent diffs are kept packed (`_Diff`): a book holding 12,000 measures
   5 MB at 5 levels a side a diff, 11 MB at 20 and 26 MB at 60 (2026-11-13,
   CPython 3.11), a quarter to a sixth of the rows themselves; a replay that
   opens on a whole universe's `book:1000` holds on average half of that a
@@ -55,11 +55,11 @@ from market_tape.registry import CHAIN_CONSECUTIVE, CHAIN_LINKED, CHAIN_SNAPSHOT
 from market_tape.schema import BookRow
 
 #: Diffs held while a Binance book waits for a snapshot it can chain onto:
-#: 20 minutes of the 100 ms stream.
-HELD_DELTAS = 12_000
+#: 20 minutes at 40 a second, as many as the export holds (`market_tape.tardis`).
+HELD_DELTAS = 48_000
 #: Diffs a good Binance book keeps after applying them, to re-base onto a
-#: snapshot that lands behind them: two minutes of the 100 ms stream.
-RECENT_DELTAS = 1_200
+#: snapshot that lands behind them: two and a half minutes at 40 a second.
+RECENT_DELTAS = 6_000
 
 
 def chains(chain: str, previous_update_id: int, update_id: int, last_update_id: int) -> bool:
@@ -95,6 +95,13 @@ class _Diff:
     @property
     def asks(self) -> Iterator[tuple[float, float]]:
         return zip(self._asks[::2], self._asks[1::2])
+
+
+def _meets(diff: _Diff, snapshot_id: int) -> bool:
+    """Whether `diff` is the first a snapshot's book takes: it spans the
+    snapshot's id, or names it as the update before its own."""
+
+    return diff.first_update_id <= snapshot_id <= diff.update_id or diff.previous_update_id == snapshot_id
 
 
 class Book:
@@ -178,7 +185,7 @@ class Book:
             self._recent.clear()
             return True
         first = kept[0]
-        if not first.first_update_id <= snapshot_id <= first.update_id:
+        if not _meets(first, snapshot_id):
             return False
         bids = {price: size for price, size in row.bids if size > 0}
         asks = {price: size for price, size in row.asks if size > 0}
@@ -236,7 +243,7 @@ class Book:
         if self._awaiting_first_delta:
             # The recorder flags the first diff after a connect as a gap because
             # it saw nothing before it; the snapshot's bracket is the authority here.
-            if not row.first_update_id <= self.snapshot_update_id <= row.update_id:
+            if not _meets(row, self.snapshot_update_id):
                 self._valid = False
                 self._recent.clear()
                 return False

@@ -1,0 +1,20 @@
+# Every liquidation OKX publishes on its perpetual swaps: one channel, no
+# symbol in it, so one listed name asks for all of them (stocks and
+# commodities too). The channel holds at most one order a contract a second.
+#
+#   python -m market_tape record --config market_tape/examples/okx-liquidations.toml --root ./tape-okx
+schema = 1
+
+[venue]
+name = "okx"
+market = "swap"
+
+[storage]
+retention_days = 30
+max_disk_gb = 5
+min_free_disk_gb = 2
+
+[[tier]]
+name = "every-swap"
+feeds = ["liquidations"]
+universe = { kind = "symbols", symbols = ["BTC-USDT-SWAP"] }

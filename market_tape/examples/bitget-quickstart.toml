@@ -1,0 +1,22 @@
+# Bitget's liquidations and prints on every listed USDT perpetual of a coin
+# (461 names on 2026-12-26). One connection carries the liquidations of all.
+#
+#   python -m market_tape record --config market_tape/examples/bitget-quickstart.toml --root ./tape-bitget
+schema = 1
+
+[venue]
+name = "bitget"
+market = "futures"             # USDT-, USDC- and coin-margined; `quote` picks among them
+
+[storage]
+retention_days = 7
+max_disk_gb = 20
+min_free_disk_gb = 2
+
+[connection]
+topics_per_connection = 50     # Bitget's own advice
+
+[[tier]]
+name = "usdt"
+feeds = ["trades", "liquidations"]
+universe = { kind = "listed", quote = "USDT" }

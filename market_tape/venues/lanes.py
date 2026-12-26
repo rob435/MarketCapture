@@ -294,6 +294,10 @@ class HourlyLane:
                     limit = feed.limit if seen is None else feed.catch_up(seen, self.clock_ns() // 1_000_000)
                     try:
                         listed, used = feed.fetch(symbol, limit)
+                        # Stamped as the answer arrives: a stamp taken before the
+                        # fetch sat behind every stream frame the fetch took.
+                        received_ns = self.clock_ns()
+                        rows = feed.rows(symbol, listed, received_ns, -1 if seen is None else seen)
                     except RateLimited as exc:
                         self.budget.note_rate_limited(exc.retry_after, self.monotonic(), self.clock_ns())
                         counts["failures"] += 1
@@ -301,15 +305,11 @@ class HourlyLane:
                         with state.lock:
                             state.rate_limited += 1
                         logging.warning("%s rest lane paused %.0fs: %s", self.venue, exc.retry_after, exc)
-                    except Exception as exc:  # one refused symbol is the next pass's
+                    except Exception as exc:  # one refused or unreadable symbol is the next pass's
                         counts["failures"] += 1
                         first_error = first_error or f"{symbol}: {exc}"
                     else:
                         self.budget.note_weight(used, self.monotonic(), self.clock_ns())
-                        # Stamped as the answer arrives: a stamp taken before the
-                        # fetch sat behind every stream frame the fetch took.
-                        received_ns = self.clock_ns()
-                        rows = feed.rows(symbol, listed, received_ns, -1 if seen is None else seen)
                         if seen is None and feed.newest_only_first:
                             rows = rows[-1:]
                         whole = True

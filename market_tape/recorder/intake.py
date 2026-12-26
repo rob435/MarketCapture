@@ -9,6 +9,10 @@ it commands and, on the `tape-intake` thread, moves the frames it read into
 the capture queue (`market_tape/recorder/queue.py`) in the order they were
 read, and `RemoteLink` is one shard's websocket as a shard's thread holds it.
 A reader that exits unasked ends every link it held, and is started again.
+
+The reader journals what it reads (`market_tape/raw.py`) when `start` is given
+a journal: each reader started writes a run of its own, and what it says of its
+journal goes to `on_journal`.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
-from market_tape import reader
+from market_tape import raw, reader
 from market_tape.recorder.queue import EVENT_HEAD, FrameQueue, Overrun, QueueItem, received_ns_of
 
 if TYPE_CHECKING:
@@ -65,9 +69,13 @@ class RemoteLink:
         #: or counted: until then a reconnect's snapshot could reach the writer
         #: ahead of this connection's last deltas.
         self.ended = threading.Event()
+        #: The venue's address it reached, once open.
+        self.address = ""
         #: Why it never opened, or why the reader ended it unasked.
         self.error = ""
         self.close_requested = False
+        #: The intake has said that no more of it comes.
+        self.gone = False
 
     def send_text(self, text: str) -> None:
         if self.close_requested or self.ended.is_set():
@@ -87,19 +95,24 @@ class RemoteLink:
             pass
 
 
+def package_environment() -> dict[str, str]:
+    """This process's environment, under which a child finds the package this process runs."""
+
+    package_root = str(Path(__file__).resolve().parents[2])
+    search = os.environ.get("PYTHONPATH")
+    return dict(os.environ, PYTHONPATH=package_root + (os.pathsep + search if search else ""))
+
+
 def spawn_reader(commands: int, events: int) -> subprocess.Popen[bytes]:
     """`python -m market_tape.reader` on its ends of the two pipes, which this
     process then closes: the reader's exit is the events pipe's end of file."""
 
-    package_root = str(Path(__file__).resolve().parents[2])
-    search = os.environ.get("PYTHONPATH")
-    environment = dict(os.environ, PYTHONPATH=package_root + (os.pathsep + search if search else ""))
     try:
         return subprocess.Popen(
             [sys.executable, "-m", "market_tape.reader", "--commands", str(commands), "--events", str(events)],
             pass_fds=(commands, events),
             stdin=subprocess.DEVNULL,
-            env=environment,
+            env=package_environment(),
         )
     finally:
         os.close(commands)
@@ -129,6 +142,18 @@ class ReaderProcess:
         #: descriptor a relaunch has closed and the kernel may have reused.
         self.command_lock = threading.Lock()
         self.links: dict[int, RemoteLink] = {}
+        #: The journal each reader is asked for, but for its run, and who hears
+        #: of it: `on_journal(note)` with the reader's `JOURNAL` events,
+        #: `on_reader_gone(launch)` once a reader that exited unasked is no more.
+        self.journal: Mapping[str, Any] | None = None
+        self.started_ns = 0
+        self.on_journal: Callable[[dict[str, Any]], None] | None = None
+        self.on_reader_gone: Callable[[int], None] | None = None
+        #: Who hears of a connection as it opens and as it is gone, on this
+        #: thread and in its place among the frames: `on_link(link, open, wall_ns, mono_ns)`.
+        self.on_link: Callable[[RemoteLink, bool, int, int], None] | None = None
+        #: Readers started, the one running included.
+        self.launches = 0
         #: Every link's tier by its ident, kept past the link: the writer reads
         #: a queued event's tier after the link that read it has ended.
         self.tiers: dict[int, str] = {}
@@ -150,7 +175,19 @@ class ReaderProcess:
         pid = getattr(self.process, "pid", None)
         return pid if isinstance(pid, int) else None
 
-    def start(self) -> None:
+    def start(
+        self,
+        journal: Mapping[str, Any] | None = None,
+        *,
+        started_ns: int = 0,
+        on_journal: Callable[[dict[str, Any]], None] | None = None,
+        on_reader_gone: Callable[[int], None] | None = None,
+    ) -> None:
+        """Start the reader and the intake; with `journal` (`market_tape/reader.py`'s
+        `journal` command, but for its run), have every reader journal."""
+
+        self.journal, self.started_ns = journal, started_ns
+        self.on_journal, self.on_reader_gone = on_journal, on_reader_gone
         self._launch()
         self.thread.start()
 
@@ -168,8 +205,16 @@ class ReaderProcess:
             os.close(commands_write)
             os.close(events_read)
             raise
+        self.launches += 1
+        self.frames.begin_reader(self.launches)
         with self.lock, self.command_lock:
             self.process, self.commands, self.events = process, commands_write, events_read
+        if self.journal is not None:
+            run = raw.run_name(self.started_ns, self.launches)
+            try:
+                self.command({"op": "journal", "run": run, **self.journal})
+            except ConnectionError:
+                pass  # gone already; the intake meets its end of file and starts another
 
     def command(self, message: Mapping[str, Any]) -> None:
         line = memoryview((json.dumps(message, separators=(",", ":")) + "\n").encode())
@@ -180,9 +225,10 @@ class ReaderProcess:
             except OSError as exc:
                 raise ConnectionError(f"the tape reader is gone: {exc}") from exc
 
-    def open(self, url: str, *, tier: str, shard: Shard, ping: str | None = None) -> RemoteLink:
+    def open(self, url: str, *, tier: str, shard: Shard, ping: str | None = None, **more: Any) -> RemoteLink:
         """Have the reader connect `url` for `shard`; block until it has, and
-        return the link. Raises what the connect failed with."""
+        return the link. `more` goes into the open as asked. Raises what the
+        connect failed with."""
 
         with self.lock:
             if self.stopping:
@@ -192,7 +238,8 @@ class ReaderProcess:
             link = RemoteLink(self, ident, tier=tier, shard=shard)
             self.links[ident] = link
         try:
-            self.command({"op": "open", "link": ident, "url": url, "shard": shard.index, "ping": ping})
+            asked = {"url": url, "shard": shard.index, "tier": tier, "ping": ping, **more}
+            self.command({"op": "open", "link": ident, **asked})
         except ConnectionError:
             self._forget(link, "the tape reader is gone")
             raise
@@ -294,11 +341,18 @@ class ReaderProcess:
             at = end
             link = links.get(ident)
             if link is None:
+                if kind == reader.JOURNAL and self.on_journal is not None:
+                    self.on_journal(json.loads(data[start:end]))
                 continue
             if kind == reader.FRAME:
                 items.append(data[event:end])
                 owners.append(link)
             elif kind == reader.OPENED:
+                link.address = str(json.loads(data[start:end]).get("address") or "")
+                if self.on_link is not None:
+                    self._queue(items, owners)
+                    items, owners = [], []
+                    self.on_link(link, True, *reader.EVENT.unpack_from(data, event)[3:])
                 link.opened.set()
             elif kind == reader.STATS:
                 link.shard.link_stats = json.loads(data[start:end])
@@ -308,9 +362,14 @@ class ReaderProcess:
                 items, owners = [], []
                 if kind == reader.DROPPED:
                     _, _, _, a, b = reader.EVENT.unpack_from(data, event)
+                    self.frames.pass_over(a)
+                    link.shard.last_message_ns = b
                     link.shard.on_frame(b, a)
                     link.shard.on_overrun(link.shard, a)
+                    self._gone(link, time.time_ns(), time.monotonic_ns())
                 else:
+                    if kind == reader.ENDED:
+                        self._gone(link, *reader.EVENT.unpack_from(data, event)[3:])
                     self._forget(link, data[start:end].decode(errors="replace") if kind == reader.FAILED else "")
         self._queue(items, owners)
         if at < size:
@@ -346,7 +405,15 @@ class ReaderProcess:
                     dropped[link] = dropped.get(link, 0) + 1
                 for link, count in dropped.items():
                     link.shard.on_overrun(link.shard, count)
+                self.frames.pass_over(len(items))
                 return
+
+    def _gone(self, link: RemoteLink, wall_ns: int, mono_ns: int) -> None:
+        """Nothing more of `link` comes: said once, at its overrun or at its end."""
+
+        if self.on_link is not None and not link.gone:
+            link.gone = True
+            self.on_link(link, False, wall_ns, mono_ns)
 
     def _forget(self, link: RemoteLink, error: str) -> None:
         with self.lock:
@@ -369,11 +436,15 @@ class ReaderProcess:
             os.close(self.events)
             self.commands = self.events = -1
         for link in links:
+            if link.opened.is_set():
+                self._gone(link, time.time_ns(), time.monotonic_ns())
             link.error = link.error or "the tape reader exited"
             link.opened.set()
             link.ended.set()
         if stopping:
             return False
+        if self.on_reader_gone is not None:
+            self.on_reader_gone(self.launches)
         logging.error("the tape reader exited (%s); its %d connections end and reconnect", code, len(links))
         while True:
             time.sleep(READER_RESPAWN_SECONDS)

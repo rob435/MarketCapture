@@ -15,6 +15,7 @@ from market_tape.__main__ import main as tape_main
 from market_tape.blocks import BlockCorrupt, BlockError, BlockReader, BlockWriter, convert_hours
 from market_tape.load import ArchiveDir, HostRoot, TapeRowError, iter_rows, iter_snapshots
 from market_tape.schema import (
+    SCHEMA_VERSION,
     KIND_BOOK_DELTA,
     KIND_BOOK_SNAPSHOT,
     KIND_TRADE,
@@ -189,7 +190,7 @@ def test_every_row_kind_round_trips_in_the_recorders_order(tmp_path: Path, codec
 
     with BlockReader(path) as reader:
         assert reader.venue == "bybit" and reader.symbol == "AGIUSDT" and reader.codec == codec
-        assert reader.header["schema"] == 2 and reader.header["rows_per_group"] == 6
+        assert reader.header["schema"] == SCHEMA_VERSION and reader.header["rows_per_group"] == 6
         read = [row for _, row in reader.rows()]
         assert read == rows
         typed = [row for _, row in reader.rows(typed=True)]
@@ -488,3 +489,38 @@ def test_the_committed_block_fixture_is_the_recorded_hour() -> None:
     assert {receipt["symbol"]: receipt["records"] for receipt in receipts.values()} == {
         symbol: sum(kinds.values()) for symbol, kinds in EXPECTED["rows_by_symbol_kind"].items()
     }
+
+
+def test_a_print_that_names_its_parties_keeps_them_and_one_that_does_not_gains_none(tmp_path: Path) -> None:
+    common = {"venue": "hyperliquid", "symbol": "BTC", "exchange_ts_ns": T, "price": "49051.0", "qty": "0.00563", "side": "Buy"}
+    rows = [
+        trade_row(**common, local_receive_ts_ns=T, trade_id="1", buyer="0xc472", seller="0x7ca1"),
+        trade_row(**common, local_receive_ts_ns=T + 1, trade_id="2"),
+    ]
+    assert "buyer" not in rows[1] and "seller" not in rows[1]
+    path = tmp_path / "segment-000000.lmtb"
+    writer = BlockWriter(path, venue="hyperliquid", symbol="BTC", codec="none")
+    for row in rows:
+        writer.append(row)
+    writer.close()
+    with BlockReader(path) as reader:
+        assert [row for _, row in reader.rows()] == rows
+
+
+def test_a_liquidations_id_is_kept_where_the_venue_gives_one(tmp_path: Path) -> None:
+    common = {
+        "venue": "lighter", "symbol": "BTCUSDT", "exchange_system_ts_ns": T, "exchange_ts_ns": T, "position_side": "Buy",
+        "qty": "0.5", "bankruptcy_price": "88000.1",
+    }
+    rows = [
+        liquidation_row(**common, local_receive_ts_ns=T, liquidation_id="8801"),
+        liquidation_row(**common, local_receive_ts_ns=T + 1),
+    ]
+    assert rows[0]["liquidation_id"] == "8801" and "liquidation_id" not in rows[1]
+    path = tmp_path / "segment-000000.lmtb"
+    writer = BlockWriter(path, venue="lighter", symbol="BTCUSDT", codec="none")
+    for row in rows:
+        writer.append(row)
+    writer.close()
+    with BlockReader(path) as reader:
+        assert [row for _, row in reader.rows()] == rows

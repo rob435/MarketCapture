@@ -23,7 +23,9 @@ What it holds the recorder to:
   `reader.SOCKET_QUEUE_FRAMES` by more than one read;
 - the status heartbeat never stops, writing resumes after every fault, and
   the run stops when asked;
-- a venue that drops every shard is not answered by every shard at once.
+- a venue that drops every shard is not answered by every shard at once;
+- the raw journal holds every frame the reader read, whatever became of it, and
+  the hours rebuilt from it hold every one of them once.
 
 `test_a_burst_day_loses_nothing_it_does_not_count` runs in seconds on a small
 universe. With `LM_TAPE_SOAK=1` the same script
@@ -54,9 +56,11 @@ import pytest
 from websockets.frames import Frame, Opcode
 from websockets.server import ServerProtocol
 
-from market_tape import pack, reader, record, storage
+from market_tape import pack, reader, record, renormalize, storage
+from market_tape import raw as journal
 from market_tape.recorder import shard as shard_module
 from market_tape.config import CaptureConfig, Feed, StorageSettings, Tier, Universe, VenueSettings
+from market_tape.load import HostRoot, iter_coverage
 from market_tape.record import Recorder
 from market_tape.venues.bybit import BybitAdapter
 
@@ -800,6 +804,7 @@ def run_burst_day(
     assert failures == [], failures
     return {
         "root": root,
+        "host": host,
         "venue": venue,
         "recorder": recorder,
         "adapter": adapter,
@@ -867,7 +872,11 @@ def assert_burst_day(outcome: dict[str, Any], script: Script) -> None:
     assert recovered == {"raw": len(raw), "recovered": len(raw), "failed": 0, "held": False}, recovered
     left = [p for p in root.rglob("segment-*") if not p.name.endswith(".zst")] + list(root.rglob("*.tmp"))
     assert left == []
-    assert not [p for p in (root.rglob("_meta/*")) if not p.name.endswith(".zst")]
+    # Both hours lost frames: each is marked for its rebuild, and nothing else of them is unfinished.
+    unfinished = [p for p in root.rglob("_meta/*") if not p.name.endswith(".zst")]
+    assert sorted(str(p.relative_to(root)) for p in unfinished) == [
+        f"2027-01-15/{hour}/_meta/{storage.REPAIR_MARK}" for hour in ("08", "09")
+    ]
     for line in (root / "manifest.jsonl").read_bytes().splitlines():
         json.loads(line)
 
@@ -927,11 +936,47 @@ def assert_burst_day(outcome: dict[str, Any], script: Script) -> None:
     assert len(attempts) <= outcome["shards"] * 4, f"{len(attempts)} refused attempts from {outcome['shards']} shards"
 
 
+def assert_rebuilt(outcome: dict[str, Any]) -> None:
+    """The day's two hours from the raw journal: the frames the queue overran on,
+    the full disk refused and the stepped clock moved are on the tape, once each."""
+
+    root: Path = outcome["root"]
+    recorder: Recorder = outcome["recorder"]
+    hours = ["2027-01-15T08", "2027-01-15T09"]
+    frames = [frame for hour in hours for frame in journal.iter_frames(HostRoot(root), hour, strict=True)]
+    assert len(frames) == recorder.received_frames, "the journal is not what the reader read"
+    probe = BybitAdapter()
+    ids: list[int] = []
+    malformed = 0
+    for frame in frames:
+        try:
+            ids.extend(_frame_id(row) for row in probe.normalize(frame.payload, 1, 1))
+        except ValueError:
+            malformed += 1
+    assert malformed >= outcome["venue"].tally.malformed >= recorder.malformed_frames  # the first counts dropped ones too
+    assert set(ids) > outcome["venue"].tally.data, "no frame the recorder dropped is in the journal"
+
+    outcome["host"].offset_ns += 3 * HOUR_NS
+    assert renormalize.repair_root(root, storage.Manifest(root), now=time.time_ns() / 1e9) == {"repaired": 2, "kept": 0}
+    again, segments = read_back(root)
+    assert sorted(again) == sorted(ids), "the rebuilt hours are not the frames the reader read"
+    assert {key.split("/")[0] for key in segments} == set(hours)
+    records = list(iter_coverage(HostRoot(root), hours))
+    assert sum(record["counts"]["written_rows"] for record in records) == len(ids)
+    assert sum(record["counts"]["received_frames"] for record in records) == len(frames)
+    assert sum(record["rebuilt"]["malformed_frames"] for record in records) == malformed
+    assert all(not record["overruns"] and not record["disk_blocked"] for record in records)
+    assert any(record["rebuilt"]["before"]["overruns"] for record in records)
+    assert not [p for p in root.rglob("_meta/*") if not p.name.endswith(".zst")]
+    assert not (root / storage.REBUILD_DIRECTORY).exists() or not list((root / storage.REBUILD_DIRECTORY).iterdir())
+
+
 def test_a_burst_day_loses_nothing_it_does_not_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader_in_thread: Any
 ) -> None:
     outcome = run_burst_day(tmp_path, monkeypatch, QUICK, reader_in_thread)
     assert_burst_day(outcome, QUICK)
+    assert_rebuilt(outcome)
 
 
 @pytest.mark.skipif(not os.environ.get("LM_TAPE_SOAK"), reason="the host-sized burst day runs with LM_TAPE_SOAK=1")
@@ -940,3 +985,4 @@ def test_a_burst_day_on_the_hosts_universe_loses_nothing_it_does_not_count(
 ) -> None:
     outcome = run_burst_day(tmp_path, monkeypatch, SOAK, reader_in_thread)
     assert_burst_day(outcome, SOAK)
+    assert_rebuilt(outcome)

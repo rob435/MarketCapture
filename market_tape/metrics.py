@@ -73,6 +73,12 @@ _NOT_A_FIELD = frozenset({"ts_ms", "realm", "kind", "state", "error", "tape"})
 _FEED_CLASSES = ("book", "trades", "ticker", "liquidations", "kline", "control")
 #: The feed classes whose clocks `status.json` `clock.feeds` reads (`market_tape/recorder/clocks.py::CLOCK_FEEDS`).
 _CLOCK_FEEDS = ("book", "trades")
+#: Where every topic rides two connections (`connection.redundancy`), each leg's
+#: readings (its shards connected, what they reconnected, the rows no other link
+#: brought, its slowest path) and how many topics have both links, one or none.
+_LEGS = (0, 1)
+_LEG_READINGS = ("connected", "reconnects", "only_rows", "rtt_ms")
+_TOPICS_UP = ("both", "one", "none")
 #: `<key in the upload stamp>` -> `<lm_tape field>`.
 _UPLOAD_STAMP_FIELDS = {
     "bytes": "upload_bytes",
@@ -110,11 +116,22 @@ TAPE_FIELDS = (
     "link_rtt_ms",
     "link_ping_rtt_ms",
     "link_out_of_order",
+    "links_a_topic",
+    *(f"leg{leg}_{reading}" for leg in _LEGS for reading in _LEG_READINGS),
+    *(f"topics_{links}_up" for links in _TOPICS_UP),
     "reader_frames_per_read",
     "reader_dwell_max_ms",
     "queue_wait_samples",
     "queue_wait_mean_ms",
     "queue_wait_max_ms",
+    "raw_frames",
+    "raw_bytes",
+    "raw_waiting_bytes",
+    "raw_lost_frames",
+    "raw_failing",
+    "raw_marked_hours",
+    "raw_repaired_hours",
+    "raw_kept_hours",
     "fast_json",
     "rss_bytes",
     "cpu_seconds",
@@ -382,11 +399,17 @@ def _status_tape_fields(fields: dict[str, float], status: Mapping[str, Any], now
                     for quantile in ("p50", "p99"):
                         put(f"{name}_{feed}_{quantile}_ms", reading.get(f"{name}_{quantile}_ms"))
     _link_fields(fields, [shard["link"] for shard in shards if shard.get("connected") and isinstance(shard.get("link"), dict)])
+    redundancy = status.get("redundancy")
+    if isinstance(redundancy, dict):
+        _leg_fields(put, redundancy, shards)
     queue_wait = status.get("queue_wait")
     if isinstance(queue_wait, dict):
         put("queue_wait_samples", queue_wait.get("samples"))
         put("queue_wait_mean_ms", queue_wait.get("wait_mean_ms"))
         put("queue_wait_max_ms", queue_wait.get("wait_max_ms"))
+    journal = status.get("raw")
+    if isinstance(journal, dict):
+        _journal_fields(put, journal)
     put("fast_json", 1.0 if status.get("fast_json") is True else 0.0 if "fast_json" in status else None)
     received = status.get("bytes")
     if isinstance(received, dict):
@@ -404,6 +427,44 @@ def _status_tape_fields(fields: dict[str, float], status: Mapping[str, Any], now
                 totals[feed_class if feed_class in totals else "other"] += number
             for name, total in totals.items():
                 fields[f"bytes_24h_{name}"] = total
+
+
+def _journal_fields(put: Callable[[str, Any], None], journal: Mapping[str, Any]) -> None:
+    """The raw journal: what the reader's stream has kept, has waiting for the
+    disk and has lost, whether a write is being refused in either stream, and
+    the hours marked for repair, rebuilt, and left as recorded."""
+
+    streams = [stream for stream in (journal.get("frames"), journal.get("rows")) if isinstance(stream, dict)]
+    if streams:
+        for name, key in (("raw_frames", "records"), ("raw_bytes", "bytes"), ("raw_waiting_bytes", "waiting_bytes"),
+                          ("raw_lost_frames", "lost_records")):
+            put(name, streams[0].get(key))
+        put("raw_failing", 1.0 if any(stream.get("failing") is True for stream in streams) else 0.0)
+    repairs = journal.get("repairs")
+    if isinstance(repairs, dict):
+        put("raw_marked_hours", _count(repairs.get("marked")))
+        put("raw_repaired_hours", repairs.get("repaired"))
+        put("raw_kept_hours", repairs.get("kept"))
+
+
+def _leg_fields(put: Callable[[str, Any], None], redundancy: Mapping[str, Any], shards: list[dict[str, Any]]) -> None:
+    put("links_a_topic", redundancy.get("links"))
+    for leg in redundancy.get("legs") or []:
+        if not isinstance(leg, dict) or leg.get("leg") not in _LEGS:
+            continue
+        for name, key in (("connected", "connected"), ("reconnects", "reconnects"), ("only_rows", "only")):
+            put(f"leg{leg['leg']}_{name}", leg.get(key))
+        paths = [
+            shard["link"].get("tcp")
+            for shard in shards
+            if shard.get("leg") == leg["leg"] and shard.get("connected") and isinstance(shard.get("link"), dict)
+        ]
+        rtts = [rtt for path in paths if isinstance(path, dict) and (rtt := _number(path.get("rtt_us"))) is not None]
+        put(f"leg{leg['leg']}_rtt_ms", max(rtts) / 1000.0 if rtts else None)
+    topics = redundancy.get("topics")
+    if isinstance(topics, dict):
+        for links in _TOPICS_UP:
+            put(f"topics_{links}_up", topics.get(links))
 
 
 def _link_fields(fields: dict[str, float], links: list[Mapping[str, Any]]) -> None:

@@ -1,0 +1,27 @@
+# Everything here that Tardis records of Bitget's crypto perpetuals in USDT:
+# 461 names on 2026-12-26. Measure a day before sizing the disk: the book is
+# 1000 levels at up to twenty changes a second a name.
+schema = 1
+
+[venue]
+name = "bitget"
+market = "futures"
+
+[storage]
+root = "/data/market-tape/bitget-futures"
+segment_max_mb = 256
+segment_buffer_kb = 128        # a whole 1000-level book is one row
+retention_days = 30
+max_disk_gb = 1000
+min_free_disk_gb = 50
+
+[connection]
+topics_per_connection = 50     # Bitget's own advice; it allows 1000
+
+[snapshots]
+cadence = "hour"
+
+[[tier]]
+name = "crypto"
+feeds = ["book:1000", "book:1", "trades", "ticker", "liquidations"]
+universe = { kind = "listed", quote = "USDT" }

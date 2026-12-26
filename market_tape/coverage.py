@@ -23,6 +23,13 @@ absent     no record grants it and no rows carry it
 | `disk_blocked` | frames were counted and thrown away for want of disk |
 | `queue_overrun` | the capture queue overran on the shard carrying its topic |
 
+Where a topic rode two connections (`connection.redundancy`), a shard and a
+disconnect say which `leg` they are of (absent, the first), and a cell is out only
+for a span in which neither leg carried it: either link throughout makes it whole.
+
+A rebuilt hour's record (`market_tape/renormalize.py`) has a `rebuilt` key and no
+overruns, and its `disk_blocked` is what the raw journal itself is missing.
+
 Every timestamp is integer nanoseconds. A span is `[from_ns, to_ns]` and every
 span in a record is clipped to that record's window.
 """
@@ -70,6 +77,10 @@ REASON_QUEUE_OVERRUN = "queue_overrun"
 #: The feed of a cell whose rows were not read: the manifest counts a symbol's
 #: rows, not which feed sent them.
 ANY_FEED = "*"
+
+#: How far before an overrun its oldest dropped frame can have been read:
+#: `market_tape/reader.py::QUEUE_PUT_TIMEOUT_SECONDS`, and a second.
+OVERRUN_REACH_NS = 6 * 1_000_000_000
 
 Span = tuple[int, int]
 
@@ -217,20 +228,21 @@ class CoverageFold:
                     if spans.spent():
                         del self._members[(name, symbol)]
 
-    def connected(self, shard: int, tier: str, topics: Sequence[str], now_ns: int) -> None:
+    def connected(self, shard: int, tier: str, topics: Sequence[str], now_ns: int, *, leg: int = 0) -> None:
         with self._lock:
-            self._shard_entry(shard, tier, topics)
+            self._shard_entry(shard, tier, topics, leg)
             open_span = self._disconnect_open.pop(shard, None)
             if open_span is not None:
                 self._disconnects.append({**open_span, "to_ns": now_ns})
 
-    def disconnected(self, shard: int, tier: str, topics: Sequence[str], now_ns: int) -> None:
+    def disconnected(self, shard: int, tier: str, topics: Sequence[str], now_ns: int, *, leg: int = 0) -> None:
         with self._lock:
-            self._shard_entry(shard, tier, topics)
+            self._shard_entry(shard, tier, topics, leg)
             if shard not in self._disconnect_open:
                 self._disconnect_open[shard] = {
                     "shard": shard,
                     "tier": tier,
+                    **({"leg": leg} if leg else {}),
                     "topics": list(topics),
                     "from_ns": now_ns,
                 }
@@ -377,12 +389,14 @@ class CoverageFold:
             },
         )
 
-    def _shard_entry(self, shard: int, tier: str, topics: Sequence[str]) -> None:
+    def _shard_entry(self, shard: int, tier: str, topics: Sequence[str], leg: int) -> None:
         entry = self._shards.setdefault(
             shard, {"index": shard, "tier": tier, "topics": [], "reconnects": 0, "resyncs": 0, "reanchors": 0}
         )
         entry["tier"] = tier
         entry["topics"] = list(topics)
+        if leg:
+            entry["leg"] = leg
 
 
 # ----------------------------------------------------------------- the ledger
@@ -558,26 +572,25 @@ def _rows_by_feed(source: Source, hour: str, symbols: set[str] | None) -> dict[t
 
 
 class _Topics:
-    """One venue topic per (venue, market, symbol, feed), from the venue's own
-    adapter. A venue no adapter records (a converted root's) names none: its
+    """The venue topics of a (venue, market, symbol, feed), from the venue's own
+    adapter; a feed may ride several (OKX's ticker is five). A venue no adapter records (a converted root's) names none: its
     records carry no shard or disconnect to match one against."""
 
     def __init__(self) -> None:
         self._adapters: dict[tuple[str, str], VenueAdapter] = {}
-        self._topics: dict[tuple[str, str, str, str], str] = {}
+        self._topics: dict[tuple[str, str, str, str], tuple[str, ...]] = {}
 
-    def of(self, venue: str, market: str, symbol: str, feed: str) -> str:
+    def of(self, venue: str, market: str, symbol: str, feed: str) -> tuple[str, ...]:
         key = (venue, market, symbol, feed)
         if key not in self._topics and venue not in VENUES:
-            self._topics[key] = ""
+            self._topics[key] = ()
         if key not in self._topics:
             adapter = self._adapters.get((venue, market))
             if adapter is None:
                 adapter = adapter_for(venue, market=market)
                 self._adapters[(venue, market)] = adapter
             name, _, arg = feed.partition(":")
-            found = adapter.topics(symbol, (Feed(name, arg or None),))
-            self._topics[key] = found[0] if found else ""
+            self._topics[key] = tuple(adapter.topics(symbol, (Feed(name, arg or None),)))
         return self._topics[key]
 
 
@@ -648,6 +661,30 @@ def _grid(
     return grid
 
 
+def _both_down(record: Mapping[str, Any], topic: str) -> list[tuple[str, list[Span]]] | None:
+    """When neither link of a topic that rode two carried it, and why; None for one that rode one."""
+
+    down: dict[int, list[Span]] = {}
+    lost: dict[int, list[Span]] = {}
+    legs = {}
+    for shard in record.get("shards") or []:
+        if topic in (shard.get("topics") or []):
+            legs[int(shard["index"])] = int(shard.get("leg") or 0)
+    for span in record.get("disconnects") or []:
+        if topic in (span.get("topics") or []):
+            leg = legs.setdefault(int(span["shard"]), int(span.get("leg") or 0))
+            down.setdefault(leg, []).append((int(span["from_ns"]), int(span["to_ns"])))
+    if len(set(legs.values())) < 2:
+        return None
+    for event in record.get("overruns") or []:
+        if int(event.get("shard", -1)) in legs:
+            # What an overrun drops was read in the seconds before it.
+            lost.setdefault(legs[int(event["shard"])], []).append((int(event["ns"]) - OVERRUN_REACH_NS, int(event["ns"])))
+    gone = _intersect(down.get(0, []), down.get(1, []))
+    either = _intersect(down.get(0, []) + lost.get(0, []), down.get(1, []) + lost.get(1, []))
+    return [(REASON_DISCONNECTED, gone), (REASON_QUEUE_OVERRUN, _subtract(either, gone))]
+
+
 def _reasons(
     records: list[dict[str, Any]], symbol: str, feed: str, topics: _Topics
 ) -> list[Reason] | None:
@@ -682,10 +719,21 @@ def _reasons(
     reasons += [Reason(REASON_MEMBERSHIP, start, end) for start, end in _subtract(covered, granted)]
     reasons += [Reason(REASON_SHED, start, end) for start, end in _subtract(granted, live)]
     for record in records:
-        topic = topics.of(str(record["venue"]), str(record.get("market") or ""), symbol, feed)
         window_to = int(record["window"]["to_ns"])
+        #: The feed's topics that rode one connection: any of them down is the cell's loss.
+        single: list[str] = []
+        for topic in topics.of(str(record["venue"]), str(record.get("market") or ""), symbol, feed):
+            both = _both_down(record, topic)
+            if both is None:
+                single.append(topic)
+                continue
+            for code, spans in both:
+                for start, end in _intersect(spans, granted):
+                    reason = Reason(code, start, end, "both links")
+                    if reason not in reasons:
+                        reasons.append(reason)
         for span in record.get("disconnects") or []:
-            if topic and topic in (span.get("topics") or []):
+            if any(topic in (span.get("topics") or []) for topic in single):
                 for start, end in _intersect([(span["from_ns"], span["to_ns"])], granted):
                     reasons.append(Reason(REASON_DISCONNECTED, start, end, f"shard {span.get('shard')}"))
         for gap in record.get("book_gaps") or []:
@@ -699,7 +747,7 @@ def _reasons(
         carriers = {
             int(shard["index"])
             for shard in record.get("shards") or []
-            if topic and topic in (shard.get("topics") or [])
+            if any(topic in (shard.get("topics") or []) for topic in single)
         }
         for event in record.get("overruns") or []:
             moment = int(event["ns"])

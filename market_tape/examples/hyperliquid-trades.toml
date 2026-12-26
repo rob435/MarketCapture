@@ -1,0 +1,18 @@
+# Every print on Hyperliquid's own dex, and nothing else.
+#
+#   python -m market_tape record --config market_tape/examples/hyperliquid-trades.toml --root ./tape-hyperliquid
+schema = 1
+
+[venue]
+name = "hyperliquid"
+market = "perp"
+
+[storage]
+retention_days = 30
+max_disk_gb = 20
+min_free_disk_gb = 2
+
+[[tier]]
+name = "perps"
+feeds = ["trades"]
+universe = { kind = "listed", quote = "USDC" }

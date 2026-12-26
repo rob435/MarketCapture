@@ -1144,8 +1144,10 @@ def test_the_status_file_carries_what_the_host_watchdog_reads(tmp_path: Path) ->
         {
             "index": 0,
             "tier": "deep",
+            "leg": 0,
             "topics": 2,
             "connected": False,
+            "address": "",
             "reconnects": 0,
             "reanchors": 0,
             "resyncs": 0,

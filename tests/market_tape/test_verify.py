@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from market_tape import raw, storage
 from market_tape.load import open_source
 from market_tape.verify import audit_hour, audit_hours, main, summarize
 
@@ -114,3 +115,37 @@ def test_cli_exit_status_and_json(host: Path, capsys: pytest.CaptureFixture[str]
     with pytest.raises(SystemExit) as refused:
         main([str(host / "nowhere"), "--hours", HOUR])
     assert refused.value.code == 2
+
+
+def test_the_raw_journal_is_audited_with_its_hour(host: Path) -> None:
+    start_ns = 1_788_048_000 * 10**9  # 2026-08-30T00:00:00Z
+    journal = raw.Journal(host, stream="frames", run=raw.run_name(start_ns, 1), about={"venue": "bybit"}, buffer_bytes=1)
+    for n in range(4):  # not started yet: the first block waits, and the next two find no room
+        event = raw.event(raw.FRAME, 1, start_ns + n, n, b'{"n":%d}' % n)
+        journal.buffer_bytes = 10**6 if n == 3 else 1
+        journal.put((event,), records=1, position=n, first_ns=start_ns + n, last_ns=start_ns + n)
+    journal.start()
+    journal.close("stopped", position=4)
+    assert _findings(host, rows=True) == [("no_coverage", "_meta/")], "a file no compression has taken is not the tape's yet"
+    compressor = storage.Compressor(host, storage.Manifest(host))
+    compressor.start()
+    compressor.close()
+    name = f"_raw/frames-{start_ns}-001-000000.lmrj.zst"
+    path = host / "_raw" / "2026-08-30" / "00" / name.removeprefix("_raw/")
+
+    # Frames the journal says it could not keep are a loss accounted for: a warning.
+    assert _findings(host) == [("no_coverage", "_meta/")]
+    audit = audit_hour(open_source(str(host)), HOUR, rows=True)
+    assert [(finding, where) for finding, where, _ in audit.findings] == [("raw_lost", name), ("no_coverage", "_meta/")]
+    assert audit.sound and "2 frames" in audit.findings[0][2]
+    assert _findings(host, rows=True, symbols=["BTCUSDT"]) == [("no_coverage", "_meta/")]
+
+    # A block damaged before it was compressed; then the archive itself; then no file at all.
+    plain = bytearray(subprocess.run(["zstd", "-dcq", str(path)], check=True, capture_output=True).stdout)
+    plain[plain.index(b'{"n":3}') + 5] ^= 1
+    path.write_bytes(subprocess.run(["zstd", "-q", "-c"], input=bytes(plain), check=True, capture_output=True).stdout)
+    assert _findings(host, rows=True) == [("digest", name), ("blocks", name), ("raw_lost", name), ("blocks", name), ("no_coverage", "_meta/")]
+    path.write_bytes(path.read_bytes()[:-20])
+    assert ("unreadable", name) in _findings(host, rows=True)
+    path.unlink()
+    assert _findings(host) == [("missing", name), ("no_coverage", "_meta/")]

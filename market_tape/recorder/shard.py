@@ -8,13 +8,21 @@ removed from the live connection in place; a connection only reconnects
 when the venue drops it. The shard is also what re-subscribes: the hourly
 re-anchor of its books and tickers, in small chunks, and one gapped book
 topic at a time. Every subscription message leaves
-`LIVE_MESSAGE_SPACING_SECONDS` after the one before it, the venues' rate.
+`LIVE_MESSAGE_SPACING_SECONDS` after the one before it, the venues' rate; a
+venue that counts an IP's messages a minute (`messages_per_minute`) has every
+shard on one schedule instead (`Pacer`), and one that names a refused
+subscribe by its silence alone (`overdue_topics`) is asked again.
+
+With `connection.redundancy = 2` each topic is on a shard of either leg. The
+second leg's shards open `LEG_APART_SECONDS` behind the first's, ask for an
+address the first is not on, and say of each subscribe that it goes out
+(`on_take`); one that is waiting out its backoff goes at once when its topics'
+other link drops (`hurry`).
 """
 
 from __future__ import annotations
 
 import logging
-import queue
 import random
 import threading
 import time
@@ -22,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from market_tape.recorder.intake import ReaderProcess, RemoteLink
-from market_tape.recorder.queue import CHAIN_RESET, LANES
+from market_tape.recorder.queue import CHAIN_RESET, LANES, Overrun
 from market_tape.venues import VenueAdapter
 
 
@@ -36,9 +44,39 @@ RECONNECT_HEALTHY_SECONDS = 60.0
 #: connection that sends it more than ten messages a second, pings and pongs
 #: included, and Bybit refuses a burst. Both venues get this spacing.
 LIVE_MESSAGE_SPACING_SECONDS = 0.12
+#: How long a second leg's shard waits before its first open.
+LEG_APART_SECONDS = 5.0
 #: Topics dropped and re-taken together. One venue message carries ten, so a
 #: chunk is one message each way and a symbol's gap is one round trip.
 REANCHOR_CHUNK = 10
+#: How long a sent subscribe goes unanswered before its topic is asked for again,
+#: on a venue that says which are (`overdue_topics`).
+ANSWER_SECONDS = 30.0
+#: The share of a venue's messages a minute the recorder lets itself send.
+PACE_SHARE = 0.9
+
+
+class Pacer:
+    """One schedule for the messages every shard of this recorder sends a venue
+    that counts them by IP. Another process on the same address is not on it."""
+
+    def __init__(self, per_minute: float) -> None:
+        if per_minute <= 0:
+            raise ValueError("messages a minute must be positive")
+        self.per_minute = per_minute
+        self.interval = 60.0 / (per_minute * PACE_SHARE)
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def wait(self, messages: int, stop: threading.Event) -> None:
+        """Take the next turn, of `messages` sent together, and wait for it or for `stop`."""
+
+        with self._lock:
+            now = time.monotonic()
+            turn = max(now, self._next)
+            self._next = turn + self.interval * messages
+        if turn > now:
+            stop.wait(turn - now)
 
 
 def shard_topics(topics: list[str], per_connection: int, group: Callable[[str], str] | None = None) -> list[list[str]]:
@@ -72,10 +110,31 @@ class Shard:
     #: the shard's own thread: the coverage fold's view of connectivity.
     on_connect: Any = None
     on_disconnect: Any = None
+    #: Called with the `Place` of a chain reset and its topics, queued or not.
+    on_reset: Any = None
+    #: Which of its topics' connections it is. With two, called with this shard,
+    #: its link and the topics, ahead of the subscribe (True) or the unsubscribe
+    #: for good (False) about to go out: it takes the place of `on_reset`.
+    leg: int = 0
+    on_take: Any = None
+    #: The addresses its topics' other links are on, which an open tries last.
+    avoid: Callable[[], list[str]] | None = None
+    #: The venue's own rate, shared by every shard; None spaces this shard's messages alone.
+    pacer: Pacer | None = None
+    #: When its last subscription message left; inf while messages are on their way out.
+    sent_at: float = float("inf")
     #: The reader process that holds every shard's socket.
     reader: ReaderProcess | None = None
     stop: threading.Event = field(default_factory=threading.Event)
     socket: RemoteLink | None = None
+    #: The venue's address its connection reached last.
+    address: str = ""
+    #: When its connection opened, on the monotonic clock; and set to end the backoff early.
+    opened_at: float = 0.0
+    hurried: threading.Event = field(default_factory=threading.Event)
+    hurried_at: float = float("-inf")
+    #: The connection is being closed to be opened again at once (`recycle`).
+    recycling: bool = False
     thread: threading.Thread | None = None
     connected: bool = False
     reconnects: int = 0
@@ -99,8 +158,26 @@ class Shard:
 
     def close(self) -> None:
         self.stop.set()
+        self.hurried.set()
         link = self.socket
         if link is not None:
+            link.request_close()
+
+    def hurry(self) -> None:
+        """Its topics' other link has just dropped: wait out no backoff past the
+        shortest. Once in `RECONNECT_HEALTHY_SECONDS`, so two links that keep
+        dropping still back off."""
+
+        if time.monotonic() - self.hurried_at >= RECONNECT_HEALTHY_SECONDS:
+            self.hurried_at = time.monotonic()
+            self.hurried.set()
+
+    def recycle(self) -> None:
+        """Close the connection and open another at once."""
+
+        link = self.socket
+        if link is not None:
+            self.recycling = True
             link.request_close()
 
     def join(self, timeout: float = 10.0) -> None:
@@ -111,8 +188,10 @@ class Shard:
         return {
             "index": self.index,
             "tier": self.tier,
+            "leg": self.leg,
             "topics": len(self.topics),
             "connected": self.connected,
+            "address": self.address,
             "reconnects": self.reconnects,
             "reanchors": self.reanchors,
             "resyncs": self.resyncs,
@@ -127,6 +206,7 @@ class Shard:
         return {
             "index": self.index,
             "tier": self.tier,
+            **({"leg": self.leg} if self.leg else {}),
             "topics": list(self.topics),
             "reconnects": self.reconnects,
             "resyncs": self.resyncs,
@@ -143,6 +223,8 @@ class Shard:
         removed = [topic for topic in self.topics if topic not in wanted]
         self.topics = list(topics)
         if (added or removed) and self.connected and self.socket is not None:
+            if removed and self.on_take is not None:
+                self.on_take(self, self.socket, removed, False)
             self._send_all(self.adapter.remove_messages(removed))
             self._reset_chains(added)
             self._send_all(self.adapter.add_messages(added))
@@ -155,8 +237,15 @@ class Shard:
         the subscribe, so the writer meets the reset between the old
         subscription's last frame and the new one's first. A queue with no
         room drops the reset; the frames behind it overrun too, which breaks
-        the chain on its own."""
+        the chain on its own.
 
+        With two links a topic, every subscribe is told of instead, whatever
+        its topics: the merge needs to know."""
+
+        if self.on_take is not None:
+            if topics and self.socket is not None:
+                self.on_take(self, self.socket, topics, True)
+            return
         based = getattr(self.adapter, "rest_based_topics", None)
         if not topics or not callable(based) or self.reader is None:
             return
@@ -164,9 +253,12 @@ class Shard:
         if not chains:
             return
         try:
-            self.reader.frames.put((CHAIN_RESET, chains, time.time_ns(), LANES, 0), block=False)
-        except queue.Full:
+            place = self.reader.frames.put_batch([(CHAIN_RESET, chains, time.time_ns(), LANES, 0)], timeout=0.0)
+        except Overrun as exc:
+            place = exc.place
             logging.warning("shard %d: no queue room to reset %d book chains", self.index, len(chains))
+        if self.on_reset is not None:
+            self.on_reset(place, chains)
 
     def anchored_count(self) -> int:
         return len(self.adapter.anchored_topics(self.topics))
@@ -197,12 +289,13 @@ class Shard:
             self.reanchor_hour = hour
             self.reanchor_cursor = 0
         books = self.adapter.anchored_topics(self.topics)
+        size = getattr(self.adapter, "topics_per_message", REANCHOR_CHUNK)
         if not self.connected or self.socket is None:
             return 0
         sent = 0
         while self.reanchor_cursor < len(books) and sent < limit:
-            chunk = books[self.reanchor_cursor : self.reanchor_cursor + REANCHOR_CHUNK]
-            if sent:
+            chunk = books[self.reanchor_cursor : self.reanchor_cursor + size]
+            if sent and self.pacer is None:
                 # Between chunks, not between a chunk's drop and re-take: the
                 # venue's incoming-message rate is what this spacing protects,
                 # and the gap it would add sits inside a symbol's blind moment.
@@ -230,14 +323,45 @@ class Shard:
         self.resyncs += 1
         return True
 
-    def _retake(self, chunk: list[str]) -> None:
-        self._send_all(self.adapter.remove_messages(chunk))
-        self._send_all(self.adapter.add_messages(chunk))
+    def ask_again(self, limit: int) -> int:
+        """Subscribe up to `limit` topics the venue never answered, and return how many."""
 
-    def _send_all(self, messages: list[str]) -> None:
+        overdue = getattr(self.adapter, "overdue_topics", None)
+        if not callable(overdue) or not self.connected or time.monotonic() - self.sent_at < ANSWER_SECONDS:
+            return 0
+        mine = set(self.topics)
+        topics = [topic for topic in overdue(ANSWER_SECONDS) if topic in mine][:limit]
+        if topics:
+            logging.warning("shard %d: %d topics unanswered, asking again: %s", self.index, len(topics), topics[0])
+            self._reset_chains(topics)
+            self._send_all(self.adapter.add_messages(topics))
+        return len(topics)
+
+    def _retake(self, chunk: list[str]) -> None:
+        if self.pacer is not None:
+            # Both ways in one turn: the topic is blind between them.
+            self.pacer.wait(2, self.stop)
+        if self.on_take is not None and self.socket is not None:
+            self.on_take(self, self.socket, chunk, True)
+        self._send_all(self.adapter.remove_messages(chunk), paced=False)
+        self._send_all(self.adapter.add_messages(chunk), paced=False)
+
+    def _send_all(self, messages: list[str], *, paced: bool = True) -> None:
+        if not messages:
+            return
+        self.sent_at = float("inf")
+        try:
+            self._send_each(messages, paced)
+        finally:
+            self.sent_at = time.monotonic()
+
+    def _send_each(self, messages: list[str], paced: bool) -> None:
         for position, text in enumerate(messages):
-            if position:
-                time.sleep(LIVE_MESSAGE_SPACING_SECONDS)
+            if self.pacer is None:
+                if position:
+                    time.sleep(LIVE_MESSAGE_SPACING_SECONDS)
+            elif paced:
+                self.pacer.wait(1, self.stop)
             link = self.socket
             if link is None:
                 return
@@ -251,7 +375,21 @@ class Shard:
         if hook is not None:
             hook(self)
 
+    def _wait(self, seconds: float) -> None:
+        """Wait before an open: with another link of its topics, no longer than the shortest backoff once hurried."""
+
+        if self.on_take is None:
+            self.stop.wait(seconds)
+            return
+        until = time.monotonic() + seconds
+        while not self.stop.is_set() and (left := until - time.monotonic()) > 0:
+            if self.hurried.wait(left):
+                self.hurried.clear()
+                until = min(until, time.monotonic() + RECONNECT_BACKOFF_MIN_SECONDS * random.uniform(0.5, 1.0))
+
     def _run(self) -> None:
+        if self.leg:
+            self._wait(LEG_APART_SECONDS)
         while not self.stop.is_set():
             opened = time.monotonic()
             self._connect_once()
@@ -260,6 +398,9 @@ class Shard:
             if self.stop.is_set():
                 return
             self.reconnects += 1
+            if self.recycling:
+                self.recycling = False
+                continue
             # A connection that lived a minute earned a fresh start; one that
             # died at once backs off, so a venue outage cannot become a storm
             # of reconnects across every shard. The draw spreads the shards a
@@ -273,7 +414,7 @@ class Shard:
             )
             delay = self.backoff_seconds * random.uniform(0.5, 1.0)
             logging.warning("shard %d disconnected; reconnecting in %.1fs", self.index, delay)
-            self.stop.wait(delay)
+            self._wait(delay)
 
     def _connect_once(self) -> None:
         """One connection's lifetime: open, subscribe, wait until it ends.
@@ -290,13 +431,16 @@ class Shard:
         ping_getter = getattr(self.adapter, "ping_message", None)
         ping_msg = ping_getter() if callable(ping_getter) else None
         assert self.reader is not None, "a shard reads through the recorder's reader process"
+        more: dict[str, Any] = {} if self.avoid is None else {"leg": self.leg, "avoid": self.avoid()}
         try:
-            link = self.reader.open(self.adapter.connection_url(topics), tier=self.tier, shard=self, ping=ping_msg)
+            link = self.reader.open(self.adapter.connection_url(topics), tier=self.tier, shard=self, ping=ping_msg, **more)
         except Exception as exc:  # a refused or timed-out connect is a reconnect
             if not self.stop.is_set():
                 logging.warning("shard %d could not connect: %s", self.index, exc)
             return
         self.socket = link
+        self.opened_at = time.monotonic()
+        self.address = link.address
         self.link_stats = {}
         try:
             if self.stop.is_set():

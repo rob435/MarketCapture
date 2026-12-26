@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -324,3 +325,26 @@ def test_the_binance_host_config_records_the_reference_quote_and_prints_and_shar
     floor = max(binance.storage.min_free_disk_gb, bybit.storage.min_free_disk_gb)
     assert binance.storage.min_free_disk_gb == bybit.storage.min_free_disk_gb, "one filesystem, one floor"
     assert binance.storage.max_disk_gb + bybit.storage.max_disk_gb + floor < int(host.group(1))
+
+
+def test_the_raw_journal_is_on_by_default_and_its_dials_must_make_sense() -> None:
+    assert parse(MINIMAL).raw == config_module.RawSettings(enabled=True, keep_hours=24.0, max_gb=12.0, ship=False)
+    chosen = parse(MINIMAL + "\n[raw]\nkeep_hours = 6\nmax_gb = 2.5\nship = true\n").raw
+    assert (chosen.keep_hours, chosen.max_gb, chosen.ship) == (6.0, 2.5, True)
+    assert parse(MINIMAL + "\n[raw]\nenabled = false\n").raw.enabled is False
+    for wrong, said in (
+        ("keep_hours = 2", "at least 3"),
+        ("max_gb = 0", "must be positive"),
+        ('ship = "yes"', "true or false"),
+        ("enabled = false\nship = true", "needs raw.enabled"),
+        ("keep_days = 2", "did you mean 'keep_hours'"),
+    ):
+        with pytest.raises(ConfigError, match=re.escape(said)):
+            parse(MINIMAL + f"\n[raw]\n{wrong}\n")
+
+
+@pytest.mark.parametrize("path", sorted([*ROOT.glob("deploy/capture/*.toml"), *ROOT.glob("market_tape/examples/*.toml")]))
+def test_a_config_reads_back_from_the_table_a_journal_states_it_as(path: Path) -> None:
+    config = load_config(path)
+    table = json.loads(json.dumps(config_module.config_table(config)))
+    assert parse_config(table, base_dir=ROOT, source_path=config.source_path) == config

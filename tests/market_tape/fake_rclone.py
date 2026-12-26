@@ -1,7 +1,7 @@
 """A stand-in rclone over a local directory, for `pack` and `fetch` tests.
 
 `remote:path` is `$FAKE_REMOTE_DIR/path`. Every call is appended to
-`$FAKE_RCLONE_LOG`. Verbs: `copyto SRC DST`, `lsjson DIR [--hash]
+`$FAKE_RCLONE_LOG`. Verbs: `copyto SRC DST` (either end the remote), `lsjson DIR [--hash]
 [--hash-type T] [--include /NAME ...] [--files-only] [--recursive]`, `cat
 [--offset N] [--count N] PATH`, `about`. `--include` keeps the names its
 anchored patterns match and `--hash-type` names the one hash to compute, as
@@ -58,14 +58,17 @@ def main(argv: list[str]) -> int:
     args = [arg for arg in args if not arg.startswith(("--bwlimit=", "--buffer-size=", "--sftp-"))]
     command = args[0]
     if command == "copyto":
-        target = _local(args[2])
+        source, target = (_local(path) if ":" in path else path for path in args[1:3])
         os.makedirs(os.path.dirname(target), exist_ok=True)
         corrupt = os.environ.get("FAKE_RCLONE_CORRUPT", "0")
         if corrupt == "1" or (corrupt == "index" and target.endswith(".index.json")):
             with open(target, "wb") as handle:
                 handle.write(b"not what was sent")
         else:
-            shutil.copyfile(args[1], target)
+            if not os.path.isfile(source):
+                print(f"error: object not found: {args[1]}", file=sys.stderr)
+                return 3
+            shutil.copyfile(source, target)
         return 0
     if command == "lsjson":
         directory = _local(args[1])
@@ -76,13 +79,14 @@ def main(argv: list[str]) -> int:
         hash_types = [args[at + 1] for at, arg in enumerate(args) if arg == "--hash-type"]
         hashed = "--hash" in args or bool(hash_types)
         rows = []
-        for name in sorted(os.listdir(directory)):
-            path = os.path.join(directory, name)
-            if not os.path.isfile(path):
-                continue
+        found = [(parent, name) for parent, _, names in os.walk(directory) for name in names]
+        if "--recursive" not in args:
+            found = [(parent, name) for parent, name in found if parent == directory]
+        for parent, name in sorted(found):
+            path = os.path.join(parent, name)
             if includes and not any(fnmatch.fnmatchcase(f"/{name}", pattern) for pattern in includes):
                 continue
-            row: dict[str, object] = {"Path": name, "Name": name, "Size": os.path.getsize(path)}
+            row: dict[str, object] = {"Path": os.path.relpath(path, directory), "Name": name, "Size": os.path.getsize(path)}
             if hashed and (not hash_types or "md5" in hash_types):
                 with open(path, "rb") as handle:
                     row["Hashes"] = {"md5": hashlib.md5(handle.read()).hexdigest()}

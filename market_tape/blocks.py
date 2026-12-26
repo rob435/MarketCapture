@@ -9,7 +9,8 @@ stop before either:
 file header      magic, version, codec, one JSON object: schema, venue, symbol, source
 block            magic, kind, codec, group, rows, min and max local_receive_ts_ns,
                  raw and stored length, CRC-32C of the stored bytes, then the payload
-                 (a string dictionary, fixed-width records, a level table for a book)
+                 (a string dictionary, fixed-width records, a level table for a book,
+                 a text table for a trade, ticker or liquidation)
 ...
 index            one 48-byte entry per block: offset, length, kind, group, rows,
                  min and max stamp, CRC-32C
@@ -32,6 +33,13 @@ whose stamps lie outside the window is never read, and a block it does read
 is checked against its CRC before it is decoded. The rows that come back are
 the JSON rows: the same keys, the same values, `parse_row` makes the same
 typed rows of them.
+
+A trade's, ticker's or liquidation's record holds its numbers as doubles, for
+a reader that scans them. Version 2 adds the text table after the records: one
+`<u4` a number (`TEXT_FIELDS`, in order), the dictionary id of the text the
+venue wrote it in, or `NO_TEXT` where the row held a JSON number, so a row
+comes back digit for digit. A version 1 file has no such table and reads as it
+always did; the records themselves are the same in both.
 
 The block payload is compressed with the `zstd` command the recorder already
 requires (codec 1) or stored raw (codec 0). Every integer is little-endian.
@@ -97,7 +105,9 @@ logger = logging.getLogger(__name__)
 FILE_MAGIC = b"LMTAPE1\0"
 INDEX_MAGIC = b"LMTIDX1\0"
 BLOCK_MAGIC = b"LMBK"
-VERSION = 1
+VERSION = 2
+#: The versions a reader takes; 1 has no text tables.
+VERSIONS = (1, 2)
 #: The manifest receipt one block file leaves behind.
 RECEIPT_KIND = "segment_blocks"
 #: Rows per group before a block is cut: about 4 MB of raw book records.
@@ -237,6 +247,16 @@ RECORD_DTYPES = {
     KIND_TAKER_VOLUME: _TAKER_VOLUME,
 }
 
+#: The numbers of a record whose venue text the text table holds; a ticker's are its `values`.
+TEXT_FIELDS: Mapping[str, tuple[str, ...]] = {
+    KIND_TRADE: ("price", "qty", "buyer", "seller"),
+    KIND_TICKER: TICKER_VALUE_FIELDS,
+    KIND_LIQUIDATION: ("qty", "bankruptcy_price", "liquidation_id"),
+}
+#: A text table's entry for a number the row held as one.
+NO_TEXT = 0xFFFFFFFF
+_TEXT = np.dtype("<u4")
+
 _COMMON_KEYS = {"kind", "venue", "symbol", "local_receive_ts_ns", "local_receive_mono_ns"}
 #: Every key a row of the kind may carry. A row with a key outside its set is
 #: refused: this format holds the contract's fields and never trims a row.
@@ -256,10 +276,10 @@ KNOWN_KEYS = {
         "restart_snapshot",
         "sequence_gap",
     },
-    KIND_TRADE: _COMMON_KEYS | {"exchange_system_ts_ns", "exchange_ts_ns", "trade_id", "price", "qty", "side"},
+    KIND_TRADE: _COMMON_KEYS | {"exchange_system_ts_ns", "exchange_ts_ns", "trade_id", "price", "qty", "side", "buyer", "seller"},
     KIND_TICKER: _COMMON_KEYS | {"exchange_system_ts_ns", "message_type", "cross_sequence", "values"},
     KIND_LIQUIDATION: _COMMON_KEYS
-    | {"exchange_system_ts_ns", "exchange_ts_ns", "position_side", "qty", "bankruptcy_price"},
+    | {"exchange_system_ts_ns", "exchange_ts_ns", "position_side", "qty", "bankruptcy_price", "liquidation_id"},
     KIND_KLINE: _COMMON_KEYS
     | {
         "interval",
@@ -395,10 +415,14 @@ def _float(row: Mapping[str, Any], name: str) -> float:
     return 0.0 if value in (None, "") else float(value)
 
 
-def _encode_records(kind: str, rows: Sequence[tuple[int, Mapping[str, Any]]]) -> tuple[bytes, bytes, int, bytes]:
-    """(dictionary, records, level count, levels) for one kind's rows of a group."""
+def _encode_records(
+    kind: str, rows: Sequence[tuple[int, Mapping[str, Any]]]
+) -> tuple[bytes, bytes, int, bytes, bytes]:
+    """(dictionary, records, level count, levels, texts) for one kind's rows of a group."""
 
     strings = _Interner()
+    texts: list[int] = []
+    text_fields = TEXT_FIELDS.get(kind, ())
     levels: list[tuple[int, int]] = []
     records: list[tuple[Any, ...]] = []
     for seq, row in rows:
@@ -412,6 +436,11 @@ def _encode_records(kind: str, rows: Sequence[tuple[int, Mapping[str, Any]]]) ->
             _int(row, "local_receive_ts_ns"),
             _int(row, "local_receive_mono_ns"),
         )
+        if text_fields:
+            held = row.get("values") or {} if kind == KIND_TICKER else row
+            for name in text_fields:
+                value = held.get(name)
+                texts.append(strings.id(value) if type(value) is str and value else NO_TEXT)
         if kind in (KIND_BOOK_SNAPSHOT, KIND_BOOK_DELTA):
             offset = len(levels)
             bids = row.get("bids") or []
@@ -536,13 +565,17 @@ def _encode_records(kind: str, rows: Sequence[tuple[int, Mapping[str, Any]]]) ->
             raise BlockError(f"unknown row kind {kind!r}")
     array = np.array(records, dtype=RECORD_DTYPES[kind])
     level_array = np.array(levels, dtype=_LEVEL)
-    return strings.encode(), array.tobytes(), len(levels), level_array.tobytes()
+    return strings.encode(), array.tobytes(), len(levels), level_array.tobytes(), np.array(texts, dtype=_TEXT).tobytes()
 
 
 # ------------------------------------------------------------------ decoding
 
 
-def _decode_records(kind: str, strings: list[str], records: np.ndarray, levels: np.ndarray) -> list[tuple[int, dict[str, Any]]]:
+def _decode_records(
+    kind: str, strings: list[str], records: np.ndarray, levels: np.ndarray, texts: np.ndarray
+) -> list[tuple[int, dict[str, Any]]]:
+    """The block's rows; `texts` is its text table, empty for a kind or a version without one."""
+
     out: list[tuple[int, dict[str, Any]]] = []
     if kind in (KIND_BOOK_SNAPSHOT, KIND_BOOK_DELTA):
         level_list = levels.tolist()
@@ -698,6 +731,14 @@ def _decode_records(kind: str, strings: list[str], records: np.ndarray, levels: 
             )
     else:  # pragma: no cover - KIND_NAMES routes here
         raise BlockError(f"unknown row kind {kind!r}")
+    if len(texts):
+        fields = TEXT_FIELDS[kind]
+        for at, name in enumerate(fields):
+            column = texts[at :: len(fields)]
+            for index in np.flatnonzero(column != NO_TEXT).tolist():
+                row = out[index][1]
+                held = row["values"] if kind == KIND_TICKER else row
+                held[name] = strings[column[index]]
     return out
 
 
@@ -832,8 +873,8 @@ class BlockWriter:
         assert self._handle is not None
         for kind in sorted(by_kind, key=lambda name: KIND_CODES[name]):
             rows = by_kind[kind]
-            dictionary, records, level_count, levels = _encode_records(kind, rows)
-            raw = dictionary + records + levels
+            dictionary, records, level_count, levels, texts = _encode_records(kind, rows)
+            raw = dictionary + records + levels + texts
             stored = _compress(raw, self.codec)
             crc = crc32c(stored)
             stamps = [_int(row, "local_receive_ts_ns") for _, row in rows]
@@ -976,8 +1017,8 @@ class BlockReader:
         magic, version, codec, _, length = FILE_HEADER.unpack(fixed)
         if magic != FILE_MAGIC:
             raise BlockError(f"{self.label}: not a block file (magic {magic!r})")
-        if version != VERSION:
-            raise BlockError(f"{self.label}: block file version {version} is not {VERSION}")
+        if version not in VERSIONS:
+            raise BlockError(f"{self.label}: block file version {version} is none of {VERSIONS}")
         if codec not in CODEC_NAMES:
             raise BlockError(f"{self.label}: unknown codec {codec}")
         raw = self._file.read(length)
@@ -990,6 +1031,7 @@ class BlockReader:
         if not isinstance(header, dict):
             raise BlockError(f"{self.label}: file header is not an object")
         header["_codec"] = codec
+        header["_version"] = version
         header["_body_offset"] = FILE_HEADER.size + length
         return header
 
@@ -1053,7 +1095,7 @@ class BlockReader:
             raise BlockCorrupt(f"{where} is cut short", entry)
         fields = BLOCK_HEADER.unpack_from(data, 0)
         magic, version, kind_code, codec, _, group, rows, min_ts, max_ts, raw_len, stored_len, crc, dict_len, level_count = fields
-        if magic != BLOCK_MAGIC or version != VERSION:
+        if magic != BLOCK_MAGIC or version != self.header["_version"]:
             raise BlockCorrupt(f"{where} has no block header", entry)
         if KIND_NAMES.get(kind_code) != entry.kind or group != entry.group or rows != entry.rows:
             raise BlockCorrupt(f"{where} is not the block its index entry describes", entry)
@@ -1070,12 +1112,14 @@ class BlockReader:
         dtype = RECORD_DTYPES[entry.kind]
         records_end = dict_len + rows * dtype.itemsize
         levels_end = records_end + level_count * _LEVEL.itemsize
-        if levels_end != len(raw):
+        text_count = rows * len(TEXT_FIELDS.get(entry.kind, ())) if version > 1 else 0
+        if levels_end + text_count * _TEXT.itemsize != len(raw):
             raise BlockCorrupt(f"{where} payload does not match its counts", entry)
         records = np.frombuffer(raw, dtype=dtype, count=rows, offset=dict_len)
         levels = np.frombuffer(raw, dtype=_LEVEL, count=level_count, offset=records_end)
+        texts = np.frombuffer(raw, dtype=_TEXT, count=text_count, offset=levels_end)
         try:
-            decoded = _decode_records(entry.kind, strings, records, levels)
+            decoded = _decode_records(entry.kind, strings, records, levels, texts)
         except (IndexError, ValueError) as exc:
             raise BlockCorrupt(f"{where} names a string its dictionary lacks: {exc}", entry) from exc
         if any(not (min_ts <= row["local_receive_ts_ns"] <= max_ts) for _, row in decoded):

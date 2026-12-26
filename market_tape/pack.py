@@ -32,14 +32,25 @@ before it looks for finished hours, each run takes the root's
 says so and moves on; on an idle root the run finishes the job itself, with the
 recorder's own recovery — partials truncated to whole lines and renamed, torn
 `.zst.tmp` dropped, every raw segment compressed, verified and receipted in
-`manifest.jsonl` — bounded by `--recover-timeout`.
+`manifest.jsonl` — bounded by `--recover-timeout`. An hour marked for repair
+(`<day>/<HH>/_meta/repair.pending`: it lost frames to an overrun or a full
+disk, or its recorder was killed) does not pack until it is rebuilt from the
+raw journal: the recorder does that on its own root, and on an idle one this
+run does it first (`market_tape/renormalize.py`).
+
+The raw journal (`market_tape/raw.py`) ships beside the hour, as
+`<day>T<HH>Z.raw.tar` with an index of its own, when the recorder's config says
+`raw.ship`, which its `status.json` carries. It is proven and ledgered as an
+hour's tar is. The local copy is the recorder's to prune (`raw.keep_hours`,
+`raw.max_gb`), never this job's.
 
 The archive on the storage box is the copy that lasts. The local tape is a
 sliding window: once an hour is in the ledger for the box the config names
 now and has been over for
 `--keep-hours`, the same run deletes its segments from the recorder's root, so
 the disk holds the last `--keep-hours` of tape plus whatever has not shipped
-yet. An hour that is not in the ledger is never deleted here, whatever its age;
+yet. Each hour shipped is noted in the root's `shipped.jsonl`, by which a
+rebuild knows to leave it alone. An hour that is not in the ledger is never deleted here, whatever its age;
 the recorder's own `retention_days` / `max_disk_gb` / `min_free_disk_gb` are the
 backstop for a tape the storage box is not taking. The `_meta` table snapshots
 stay: with a daily cadence the day's first hour holds the snapshot every later
@@ -67,18 +78,24 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import IO, Any, Iterable, Mapping, cast
 
+from market_tape import raw as journal
 from market_tape.storage import (
     ZSTD_TIMEOUT_SECONDS,
     Compressor,
     Manifest,
+    adopt_owner,
     discard_file_cache,
+    is_raw_journal,
     lock_root,
     read_receipts,
+    repair_marks,
     unlock_root,
 )
 
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 HOUR_RE = re.compile(r"^\d{2}$")
+#: The hours this job has shipped from a root, noted under it for whoever would change one.
+SHIPPED_NAME = "shipped.jsonl"
 #: The recorder's `UMask=0027`. `main` runs under 0o077 for its own state — the
 #: ledger, the lock, staging — but what it writes under a tape root belongs to
 #: the tape.
@@ -107,7 +124,7 @@ SHED_INTERVAL_SECONDS = 1.0
 
 @dataclass(frozen=True)
 class Candidate:
-    """One archive to build: a finished hour."""
+    """One archive to build: a finished hour, or its raw journal."""
 
     name: str
     day: str
@@ -145,15 +162,23 @@ def _has_archives(directory: Path) -> bool:
 
 
 def _raw_work(root: Path) -> int:
-    """Segments under the root that no compression has taken: the closed raw
-    files, and the `.jsonl.partial` a writer had open."""
+    """Segments and raw journal files under the root that no compression has
+    taken: the closed ones, and the `.partial` ones a writer had open."""
 
     closed = sum(1 for path in root.rglob("segment-*.jsonl") if path.is_file())
-    return closed + sum(1 for path in root.rglob("*.jsonl.partial") if path.is_file())
+    journals = sum(1 for path in (root / journal.DIRECTORY).glob("*/*/*") if is_raw_journal(path.name))
+    return closed + journals + sum(1 for path in root.rglob("*.jsonl.partial") if path.is_file())
 
 
-def recover_idle_root(tape: Tape, *, timeout: float, dry_run: bool) -> dict[str, Any]:
-    """Compress what a stopped recorder left raw, on a root no recorder holds.
+def _unrepaired(root: Path) -> bool:
+    """Whether an hour is marked for repair, or a killed recorder left hours to mark."""
+
+    return bool(repair_marks(root)) or any((root / journal.DIRECTORY).glob("running-*.json"))
+
+
+def recover_idle_root(tape: Tape, *, timeout: float, dry_run: bool, now: float | None = None) -> dict[str, Any]:
+    """Compress what a stopped recorder left raw, on a root no recorder holds,
+    and rebuild the hours of it marked for repair.
 
     The lock is the whole decision: a live recorder's compressor owns its raw
     files, deferred ones included, and two compressors on one root would race
@@ -174,15 +199,22 @@ def recover_idle_root(tape: Tape, *, timeout: float, dry_run: bool) -> dict[str,
             )
         return {"raw": raw, "recovered": 0, "failed": 0, "held": True}
     try:
-        if not raw:
+        if not raw and not _unrepaired(tape.root):
             return {"raw": 0, "recovered": 0, "failed": 0, "held": False}
         if dry_run:
-            print(f"would recover {raw} raw segment(s) under {tape.root} (root idle)")
+            if raw:
+                print(f"would recover {raw} raw segment(s) under {tape.root} (root idle)")
+            for day, hour in repair_marks(tape.root):
+                print(f"would rebuild {day}T{hour}Z under {tape.root} from its raw journal (root idle)")
             return {"raw": raw, "recovered": 0, "failed": 0, "held": False}
+        from market_tape.renormalize import repair_root
+
         started = time.monotonic()
         umask = os.umask(RECOVERY_UMASK)
+        manifest = Manifest(tape.root)
+        repairs = {"repaired": 0, "kept": 0}
         try:
-            compressor = Compressor(tape.root, Manifest(tape.root), backlog_max_bytes=0)
+            compressor = Compressor(tape.root, manifest, backlog_max_bytes=0)
             compressor.start()
             try:
                 compressor.close(timeout=timeout)
@@ -201,8 +233,16 @@ def recover_idle_root(tape: Tape, *, timeout: float, dry_run: bool) -> dict[str,
                         break
                 compressor.pending.put(None)
                 compressor.thread.join(ZSTD_TIMEOUT_SECONDS)
+            repairs = repair_root(tape.root, manifest, now=time.time() if now is None else now)
         finally:
             os.umask(umask)
+        if any(repairs.values()):
+            print(
+                f"market tape: {tape.name}: {repairs['repaired']} hour(s) rebuilt from the raw journal, "
+                f"{repairs['kept']} left as recorded"
+            )
+        if not raw:
+            return {"raw": 0, "recovered": 0, "failed": 0, "held": False}
         print(
             f"market tape: {tape.name}: {raw} raw segment(s) under {tape.root} "
             f"in {time.monotonic() - started:.0f}s: compressed={compressor.compressed} failed={compressor.failed}"
@@ -226,6 +266,26 @@ def finished_candidates(root: Path, *, now: float, grace_seconds: float) -> list
                 continue
             candidates.append(Candidate(f"{day}T{child.name}Z", day, child.name, (child,)))
     return candidates
+
+
+def journal_candidates(root: Path, *, now: float, grace_seconds: float) -> list[Candidate]:
+    """Finished hours of a root's raw journal, when its recorder ships it (`raw.ship`)."""
+
+    status = root / "status.json"
+    if not status.is_file():
+        return []
+    try:
+        said = json.loads(status.read_text(encoding="utf-8")).get("raw") or {}
+    except (ValueError, AttributeError) as exc:
+        # The hours ship all the same: they are what cannot wait.
+        print(f"market tape: {status} cannot be read, so no raw journal ships this run: {exc}", file=sys.stderr)
+        return []
+    if not said.get("ship") or not (root / journal.DIRECTORY).is_dir():
+        return []
+    return [
+        Candidate(f"{hour.name}.raw", hour.day, hour.hour, hour.directories)
+        for hour in finished_candidates(root / journal.DIRECTORY, now=now, grace_seconds=grace_seconds)
+    ]
 
 
 def box_of(config: Path, remote: str) -> str:
@@ -391,7 +451,7 @@ def build_archive(
             )
             members.append((path, arcname))
     manifest = {
-        "kind": "market_tape_hour",
+        "kind": "market_tape_raw_hour" if candidate.name.endswith(".raw") else "market_tape_hour",
         "name": candidate.name,
         "tape": tape,
         "day": candidate.day,
@@ -649,6 +709,10 @@ def ship(
                 "uploaded_at": datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
             append_ledger(ledger_path, row)
+            if candidate.directories[0].parent.parent == root:
+                note = {name: row[name] for name in ("name", "remote_path", "box", "uploaded_at")}
+                append_ledger(root / SHIPPED_NAME, note)
+                adopt_owner(root / SHIPPED_NAME)
             shipped.append(row)
             print(f"market tape: shipped {candidate.name} files={manifest['file_count']} bytes={size} -> {remote_path}")
         finally:
@@ -847,12 +911,14 @@ def main(argv: list[str] | None = None) -> int:
     # An hour holding one raw file is refused by `finished_candidates`, so this
     # comes first: what it compresses ships in this same run.
     recovered = sum(
-        int(recover_idle_root(tape, timeout=args.recover_timeout, dry_run=args.dry_run)["recovered"])
+        int(recover_idle_root(tape, timeout=args.recover_timeout, dry_run=args.dry_run, now=now)["recovered"])
         for tape in present
     )
     pending: list[tuple[Tape, Candidate]] = []
     for tape in present:
-        for candidate in finished_candidates(tape.root, now=now, grace_seconds=args.grace_seconds):
+        hours = finished_candidates(tape.root, now=now, grace_seconds=args.grace_seconds)
+        journals = journal_candidates(tape.root, now=now, grace_seconds=args.grace_seconds)
+        for candidate in sorted(hours + journals, key=lambda candidate: candidate.name):
             remote_path = f"{tape.remote}/{candidate.remote_name}"
             if remote_path in ledger:
                 continue

@@ -35,17 +35,30 @@ gateway sent the message (on a trade row, the message that carried the
 print), `exchange_engine_ts_ns` when its matching engine produced it,
 `exchange_ts_ns` the event's own time (a trade, a liquidation).
 
-Prices and sizes are stored as the venue's decimal strings inside book
-levels, so no precision is lost; the typed rows convert to float.
+Prices and sizes are stored as the venue's own decimal text, so no digit is
+lost: inside book levels, and since schema 3 on trades (`price`, `qty`),
+liquidations (`qty`, `bankruptcy_price`) and every ticker value but
+`next_funding_time_ms`. A row of schema 1 or 2 holds those as JSON numbers,
+and a value no venue wrote as text (Binance's `open_interest_value`, worked
+out here) is a number in any schema; a reader takes both. The typed rows
+convert to float. Candles, settled funding and the REST lanes' ratios and
+volumes stay numbers.
+
+A trade row names both parties, `buyer` and `seller` (wallet addresses),
+where the venue does (Hyperliquid); elsewhere it carries neither key.
+
+A liquidation's `qty` is what the liquidating order filled. A Binance row
+of schema 2 states what the order asked for instead.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Union
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 KIND_BOOK_SNAPSHOT = "orderbook_snapshot"
 KIND_BOOK_DELTA = "orderbook_delta"
@@ -101,6 +114,8 @@ TICKER_VALUE_FIELDS = (
 TICKER_INT_FIELDS = frozenset({"next_funding_time_ms"})
 _TICKER_VALUE_SET = frozenset(TICKER_VALUE_FIELDS)
 
+#: A number as a row keeps it: the venue's text, or a JSON number where no text was.
+Number = str | float | int
 Level = tuple[float, float]
 RawLevel = list[str] | tuple[str, str]
 
@@ -110,6 +125,33 @@ class SchemaError(ValueError):
 
 
 # ------------------------------------------------------------- constructors
+
+
+def kept_number(value: Any, name: str) -> Number:
+    """`value` as a row keeps it: the venue's text untouched, any other number
+    as a float. What reads as no finite number is refused, never kept or zeroed."""
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise SchemaError(f"{name} is not a number: {value!r}") from exc
+    if number - number != 0.0:
+        raise SchemaError(f"{name} is not finite: {value!r}")
+    return value if type(value) is str else number
+
+
+def table_number(value: Any, name: str) -> int | float:
+    """A venue table's decimal text as the JSON number an instruments answer states."""
+
+    number = float(kept_number(value, name))
+    return int(number) if number.is_integer() else number
+
+
+def iso_ms(ms: int) -> str:
+    """Milliseconds since the epoch as `2026-12-26T08:00:00.000Z`."""
+
+    moment = datetime.fromtimestamp(ms // 1_000, timezone.utc)
+    return f"{moment:%Y-%m-%dT%H:%M:%S}.{ms % 1_000:03d}Z"
 
 
 def book_row(
@@ -206,15 +248,17 @@ def trade_row(
     local_receive_ts_ns: int,
     exchange_ts_ns: int,
     trade_id: str,
-    price: float,
-    qty: float,
+    price: Number,
+    qty: Number,
     side: str,
     exchange_system_ts_ns: int = 0,
     local_receive_mono_ns: int = 0,
+    buyer: str = "",
+    seller: str = "",
 ) -> dict[str, Any]:
     if side not in SIDES:
         raise SchemaError(f"trade side must be Buy or Sell, got {side!r}")
-    return {
+    row = {
         "kind": KIND_TRADE,
         "venue": venue,
         "symbol": symbol,
@@ -223,10 +267,13 @@ def trade_row(
         "exchange_system_ts_ns": int(exchange_system_ts_ns),
         "exchange_ts_ns": int(exchange_ts_ns),
         "trade_id": str(trade_id),
-        "price": float(price),
-        "qty": float(qty),
+        "price": kept_number(price, "price"),
+        "qty": kept_number(qty, "qty"),
         "side": side,
     }
+    if buyer or seller:
+        row["buyer"], row["seller"] = str(buyer), str(seller)
+    return row
 
 
 def ticker_row(
@@ -236,7 +283,7 @@ def ticker_row(
     local_receive_ts_ns: int,
     exchange_system_ts_ns: int,
     message_type: str,
-    values: Mapping[str, float | int],
+    values: Mapping[str, Number],
     cross_sequence: int = 0,
     local_receive_mono_ns: int = 0,
 ) -> dict[str, Any]:
@@ -263,13 +310,14 @@ def liquidation_row(
     exchange_system_ts_ns: int,
     exchange_ts_ns: int,
     position_side: str,
-    qty: float,
-    bankruptcy_price: float,
+    qty: Number,
+    bankruptcy_price: Number,
     local_receive_mono_ns: int = 0,
+    liquidation_id: str = "",
 ) -> dict[str, Any]:
     if position_side not in SIDES:
         raise SchemaError(f"liquidation side must be Buy or Sell, got {position_side!r}")
-    return {
+    row = {
         "kind": KIND_LIQUIDATION,
         "venue": venue,
         "symbol": symbol,
@@ -278,9 +326,12 @@ def liquidation_row(
         "exchange_system_ts_ns": int(exchange_system_ts_ns),
         "exchange_ts_ns": int(exchange_ts_ns),
         "position_side": position_side,
-        "qty": float(qty),
-        "bankruptcy_price": float(bankruptcy_price),
+        "qty": kept_number(qty, "qty"),
+        "bankruptcy_price": kept_number(bankruptcy_price, "bankruptcy_price"),
     }
+    if liquidation_id:
+        row["liquidation_id"] = str(liquidation_id)
+    return row
 
 
 def kline_row(
@@ -585,6 +636,8 @@ class TradeRow:
     side: str
     exchange_system_ts_ns: int = 0
     local_receive_mono_ns: int = 0
+    buyer: str = ""
+    seller: str = ""
 
     kind = KIND_TRADE
 
@@ -818,6 +871,8 @@ def parse_row(obj: Mapping[str, Any]) -> Row:
             side=side,
             exchange_system_ts_ns=_int(obj, "exchange_system_ts_ns"),
             local_receive_mono_ns=mono,
+            buyer=str(obj.get("buyer") or ""),
+            seller=str(obj.get("seller") or ""),
         )
     if kind == KIND_TICKER:
         raw_values = obj.get("values")

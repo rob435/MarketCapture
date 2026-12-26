@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from market_tape.config import ConfigError, parse_feed
-from market_tape.venues.bybit import PUBLIC_LINEAR_WS, BybitAdapter
+from market_tape.venues.bybit import PUBLIC_LINEAR_WS, SPEC, BybitAdapter
 
 
 def rows(adapter: BybitAdapter, message: dict[str, Any], received_ns: int) -> list[dict[str, Any]]:
@@ -122,15 +122,16 @@ def test_the_normalizer_preserves_ticker_deltas_and_liquidations() -> None:
         "message_type": "delta",
         "cross_sequence": 42,
         "values": {
-            "mark_price": 0.00105,
-            "open_interest_value": 125000.0,
-            "funding_rate": -0.0001,
+            # The venue's own text, digit for digit.
+            "mark_price": "0.00105",
+            "open_interest_value": "125000",
+            "funding_rate": "-0.0001",
             "next_funding_time_ms": 1_800_003_600_000,
         },
     }
     assert liquidation["position_side"] == "Buy"
-    assert liquidation["qty"] == 20000.0
-    assert liquidation["bankruptcy_price"] == 0.0009
+    assert liquidation["qty"] == "20000"
+    assert liquidation["bankruptcy_price"] == "0.0009"
     assert liquidation["exchange_ts_ns"] == 1_800_000_000_019_000_000
     assert liquidation["venue"] == "bybit"
 
@@ -277,6 +278,59 @@ def test_the_listed_universe_is_the_trading_crypto_usdt_perpetuals() -> None:
     assert adapter.excluded_listed(instruments, quote="USDC") == {}
 
 
+def _table_row(symbol: str, **changed: Any) -> dict[str, Any]:
+    """An `instruments-info` row, cut to what is read of it."""
+
+    return {
+        "symbol": symbol, "contractType": "LinearPerpetual", "status": "Trading", "baseCoin": symbol[:-4], "quoteCoin": "USDT",
+        "settleCoin": "USDT", "launchTime": "1700209664000", "deliveryTime": "0", "symbolType": "innovation",
+        "priceFilter": {"minPrice": "0.000001", "maxPrice": "19.999998", "tickSize": "0.000001"},
+        "lotSizeFilter": {"minOrderQty": "10", "qtyStep": "10", "minNotionalValue": "5"},
+        **changed,
+    }
+
+
+def test_the_instrument_table_reads_as_tardis_instruments() -> None:
+    found = SPEC.tardis_instruments(  # type: ignore[misc]
+        [
+            _table_row("AGIUSDT"),
+            _table_row("BTC-26MAR27", contractType="LinearFutures", baseCoin="BTC", deliveryTime="1806048000000", symbolType=""),
+            _table_row("NVDAUSDT", symbolType="stock"),
+            _table_row("GONEUSDT", status="Settling", deliveryTime="1798275600000", symbolType="new word"),
+            _table_row("ODDUSDT", contractType="SomethingElse"),
+        ]
+    )
+    assert list(found) == ["AGIUSDT", "BTC-26MAR27", "NVDAUSDT", "GONEUSDT"]
+    assert found["AGIUSDT"] == {
+        "id": "AGIUSDT",
+        "exchange": "bybit",
+        "type": "perpetual",
+        "active": True,
+        "baseCurrency": "AGI",
+        "quoteCurrency": "USDT",
+        "priceIncrement": 0.000001,
+        "amountIncrement": 10,
+        "minTradeAmount": 10,
+        "minNotional": 5,
+        "makerFee": 0.0002,
+        "takerFee": 0.00055,
+        "inverse": False,
+        "contractType": "linear_perpetual",
+        "contractMultiplier": 1,
+        "listing": "2023-11-17T08:27:44.000Z",
+        "settlementCurrency": "USDT",
+        "underlyingType": "native",
+    }
+    dated = found["BTC-26MAR27"]
+    assert (dated["type"], dated["contractType"], dated["expiry"]) == ("future", "linear_future", "2027-03-26T08:00:00.000Z")
+    assert found["NVDAUSDT"]["underlyingType"] == "equity"
+    # A perpetual states a last day only once the venue has set one; a class Tardis has no word for is left out.
+    assert not found["GONEUSDT"]["active"] and found["GONEUSDT"]["expiry"] == "2026-12-26T09:00:00.000Z"
+    assert "underlyingType" not in found["GONEUSDT"] and "expiry" not in found["AGIUSDT"]
+    with pytest.raises(ValueError, match="ETHUSDT qtyStep"):
+        SPEC.tardis_instruments([_table_row("ETHUSDT", lotSizeFilter={"minOrderQty": "1"})])  # type: ignore[misc]
+
+
 def test_turnover_ranks_highest_first_and_funding_reads_as_a_fraction() -> None:
     adapter = BybitAdapter()
     tickers = [
@@ -314,7 +368,7 @@ def test_live_subscription_changes_and_the_24h_change_field() -> None:
         ),
         7,
     )
-    assert rows[0]["values"] == {"price_change_24h_pct": -0.1234, "turnover_24h": 42.0}
+    assert rows[0]["values"] == {"price_change_24h_pct": "-0.1234", "turnover_24h": "42"}
     assert adapter.turnovers([{"symbol": "a", "turnover24h": "5"}, {"symbol": "b", "turnover24h": "x"}, {"symbol": "c"}]) == {
         "A": 5.0,
         "C": 0.0,
@@ -342,12 +396,26 @@ def test_the_ticker_normalizer_takes_the_trailing_marks() -> None:
         1_800_000_000_010_000_000,
     )[0]
     assert ticker["values"] == {
-        "last_price": 1.0,
-        "prev_price_1h": 0.98,
-        "prev_price_24h": 0.90,
-        "high_price_24h": 1.05,
-        "low_price_24h": 0.88,
+        "last_price": "1.0",
+        "prev_price_1h": "0.98",
+        "prev_price_24h": "0.90",
+        "high_price_24h": "1.05",
+        "low_price_24h": "0.88",
     }
+
+
+def test_a_print_keeps_every_digit_the_venue_wrote_and_one_without_a_price_is_refused() -> None:
+    """A price or size stored as a double lost what a double cannot hold; one
+    that was missing stood on the tape as zero."""
+
+    def push(**trade: str) -> dict[str, Any]:
+        return {"topic": "publicTrade.AGIUSDT", "ts": 1, "data": [{"s": "AGIUSDT", "S": "Buy", "i": "one", "T": 1, **trade}]}
+
+    (row,) = rows(BybitAdapter(), push(p="0.0000001234567890123456789", v="9007199254740993"), 1)
+    assert (row["price"], row["qty"]) == ("0.0000001234567890123456789", "9007199254740993")
+    for damaged in ({"v": "1"}, {"p": "", "v": "1"}, {"p": "1", "v": "nan"}, {"p": "x", "v": "1"}):
+        with pytest.raises(ValueError, match="price is not|qty is not"):
+            rows(BybitAdapter(), push(**damaged), 1)
 
 
 def _funding_history(stamps_and_rates: list[tuple[int, str]]) -> list[dict[str, str]]:

@@ -1,0 +1,25 @@
+# A first recording of Lighter on any machine: three names' whole book, top of
+# book, prints, liquidations, stats and settled funding.
+#
+# From a region the venue restricts, its reference says to read through
+# `ws_url = "wss://mainnet.zklighter.elliot.ai/stream?readonly=true"`.
+#
+#   python -m market_tape record --config market_tape/examples/lighter-quickstart.toml --root ./tape-lighter
+schema = 1
+
+[venue]
+name = "lighter"
+market = "perp"
+
+[storage]
+retention_days = 7
+max_disk_gb = 5
+min_free_disk_gb = 2
+# A whole book is one row on every subscribe, however many levels rest: about
+# 40 bytes a level. Each symbol's write buffer must hold it.
+segment_buffer_kb = 1024
+
+[[tier]]
+name = "majors"
+feeds = ["book:full", "book:1", "trades", "liquidations", "ticker", "funding"]
+universe = { kind = "symbols", symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"] }

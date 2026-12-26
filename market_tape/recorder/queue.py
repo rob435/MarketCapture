@@ -10,6 +10,11 @@ item count alone lets a backlog of large book snapshots past the process's
 memory ceiling. A socket frame is queued as the reader's event, the events
 pipe's own bytes, so a backlog of a million frames is a million objects and
 not several million.
+
+The queue's order is the tape's, so the queue is also what says where in it a
+lane's rows stood (`Place`): after how many of which reader's frames. The raw
+journal keeps the frames and the lanes' rows in two streams, and a rebuild puts
+them back together by these places (`market_tape/raw.py::replay`).
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ import struct
 import time
 from bisect import bisect_right
 from itertools import accumulate
-from typing import Any
+from typing import Any, NamedTuple
 
 
 LANES = "lanes"
@@ -28,7 +33,10 @@ LANES = "lanes"
 #: adapter (`chain_reset`) in tape order: after the last frame of the old
 #: subscription, ahead of the first of the new.
 CHAIN_RESET = "chain_reset"
-#: A queued chain reset's estimate per topic name.
+#: Another, with two links a topic (`connection.redundancy`): `(LINK_EVENT, said, ns, LANES, 0)`,
+#: what became of a connection, for the merge (`market_tape/recorder/links.py`) to meet in its place among the frames.
+LINK_EVENT = "link_event"
+#: A queued chain reset's, or link event's, estimate per topic name.
 QUEUE_TOPIC_BYTES = 64
 #: What the writer takes. A socket frame is queued as the reader's event, the
 #: events pipe's bytes (`reader.EVENT`, then the payload), one object whose
@@ -76,15 +84,28 @@ def queue_item_bytes(item: QueueItem | None) -> int:
         return QUEUE_ITEM_OVERHEAD_BYTES + len(item[1])
     if item[0] == CHAIN_RESET:
         return QUEUE_ITEM_OVERHEAD_BYTES + QUEUE_TOPIC_BYTES * len(item[1])
+    if item[0] == LINK_EVENT:
+        return QUEUE_ITEM_OVERHEAD_BYTES + QUEUE_TOPIC_BYTES * (4 + len(item[1].get("topics") or ()))
     return QUEUE_ITEM_OVERHEAD_BYTES + QUEUE_ROW_BYTES * len(item[1])
 
 
-class Overrun(queue.Full):
-    """`FrameQueue.put_batch` ran out of time with `dropped` of its items not taken."""
+class Place(NamedTuple):
+    """Where a lane's item stood in the queue: behind `position` frames of
+    reader `launch` (the recorder's first is 1), the `ordinal`th of its kind."""
 
-    def __init__(self, dropped: int) -> None:
+    launch: int
+    position: int
+    ordinal: int
+
+
+class Overrun(queue.Full):
+    """`FrameQueue.put_batch` ran out of time with `dropped` of its items not
+    taken; `place` is where they would have stood."""
+
+    def __init__(self, dropped: int, place: Place = Place(0, 0, 0)) -> None:
         super().__init__(dropped)
         self.dropped = dropped
+        self.place = place
 
 
 class FrameQueue(queue.Queue[Any]):
@@ -100,6 +121,42 @@ class FrameQueue(queue.Queue[Any]):
         self.max_bytes = max_bytes
         #: Maintained under the queue's lock, and only while `max_bytes` bounds.
         self.queued_bytes = 0
+        #: The next item's `Place`, under the queue's lock.
+        self.launch = 0
+        self.position = 0
+        self.ordinal = 0
+
+    def begin_reader(self, launch: int) -> None:
+        """Every frame from here on is reader `launch`'s."""
+
+        with self.mutex:
+            self.launch, self.position = launch, 0
+
+    def place(self) -> Place:
+        """A place of its own, behind everything queued so far, for what is no item of the queue's."""
+
+        with self.mutex:
+            self.ordinal += 1
+            return Place(self.launch, self.position, self.ordinal)
+
+    def pass_over(self, frames: int) -> None:
+        """Frames the reader read here that will not be queued: dropped, by it or by the intake."""
+
+        with self.mutex:
+            self.position += frames
+
+    def push(self, item: Any) -> Place:
+        """Queue one lane item whatever the bounds say, for one that may be
+        neither dropped nor waited for: a link's event is rare and small."""
+
+        with self.mutex:
+            self.queue.append(item)
+            self.unfinished_tasks += 1
+            if self.max_bytes > 0:
+                self.queued_bytes += queue_item_bytes(item)
+            self.ordinal += 1
+            self.not_empty.notify()
+            return Place(self.launch, self.position, self.ordinal)
 
     def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
         self.put_batch([item], timeout=timeout if block else 0.0)
@@ -110,15 +167,17 @@ class FrameQueue(queue.Queue[Any]):
             self.queued_bytes -= queue_item_bytes(item)
         return item
 
-    def put_batch(self, items: list[Any], timeout: float | None = None) -> None:
-        """Add a batch in order, as much as has room under each lock acquisition,
+    def put_batch(self, items: list[Any], timeout: float | None = None) -> Place:
+        """Add a batch in order, frames or a lane's items, never both, as much as has room under each lock acquisition,
         waiting for room for the rest. Room is both bounds at once, except that an
         empty queue always takes the next item, so one frame larger than
         `max_bytes` cannot wedge its shard. A batch may be larger than the queue.
 
-        Raises `Overrun` when `timeout` runs out; the items already taken stay queued."""
+        Returns the `Place` of its last item. Raises `Overrun` when `timeout`
+        runs out; the items already taken stay queued."""
         if not items:
-            return
+            return Place(self.launch, self.position, self.ordinal)
+        frames = type(items[0]) is bytes
         # Summed before the lock: items[a:b] hold ends[b - 1] - ends[a - 1] bytes.
         ends = list(accumulate(map(queue_item_bytes, items))) if self.max_bytes > 0 else None
         with self.not_full:
@@ -139,15 +198,21 @@ class FrameQueue(queue.Queue[Any]):
                     self.queue.extend(items[taken : taken + room])
                     taken += room
                     self.unfinished_tasks += room
+                    if frames:
+                        self.position += room
+                    else:
+                        self.ordinal += room
                     self.not_empty.notify()
                     if taken == len(items):
-                        return
+                        return Place(self.launch, self.position, self.ordinal)
                 if endtime is None:
                     self.not_full.wait()
                     continue
                 remaining = endtime - time.monotonic()
                 if remaining <= 0.0:
-                    raise Overrun(len(items) - taken)
+                    if not frames:
+                        self.ordinal += 1
+                    raise Overrun(len(items) - taken, Place(self.launch, self.position, self.ordinal))
                 self.not_full.wait(remaining)
 
     def get_batch(self, max_items: int = 500, timeout: float = 1.0) -> list[Any]:
@@ -170,14 +235,19 @@ class FrameQueue(queue.Queue[Any]):
                 items.append(self._get())
             else:
                 popleft = q.popleft
-                for _ in range(n):
-                    item = popleft()
-                    if item is None:
-                        q.appendleft(None)
+                items = [popleft() for _ in range(n)]
+                held = 0
+                for at, item in enumerate(items):
+                    if type(item) is bytes:  # as `queue_item_bytes` counts it: nearly every item, without the call
+                        held += QUEUE_EVENT_OVERHEAD_BYTES + len(item)
+                    elif item is None:
+                        q.extendleft(reversed(items[at:]))
+                        del items[at:]
                         break
-                    items.append(item)
+                    elif self.max_bytes > 0:
+                        held += queue_item_bytes(item)
                 if self.max_bytes > 0:
-                    self.queued_bytes -= sum(map(queue_item_bytes, items))
+                    self.queued_bytes -= held
             # One wake per slot freed, as `Queue.get` gives: a drain of hundreds
             # waking one shard leaves the rest blocked on room that is there.
             if getattr(self.not_full, "_waiters", None):

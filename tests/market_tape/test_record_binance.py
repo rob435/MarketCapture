@@ -2,7 +2,7 @@
 
 The real `Recorder` — its reader process, shards, writer, compressor and
 coverage fold — records a local venue that routes streams by URL path as
-Binance does (`/stream` carries `bookTicker` and `trade`, `/market/stream`
+Binance does (`/public/stream` carries `bookTicker` and `trade`, `/market/stream`
 the rest, each dropping the other's silently), subscribes by frames on the
 open socket, refuses a stream it does not list, and serves the REST tables
 `listed` resolves from. What it holds the recorder to:
@@ -49,7 +49,7 @@ INSTRUMENTS = [
 ]
 #: Listed, but the venue refuses its streams.
 REFUSED = "goneusdt"
-PATHS = {"/stream": ("bookTicker", "trade"), "/market/stream": ("markPrice@1s", "ticker")}
+PATHS = {"/public/stream": ("bookTicker", "trade"), "/market/stream": ("markPrice@1s", "ticker")}
 
 
 @dataclass
@@ -167,11 +167,11 @@ def test_the_recorder_records_binance_top_of_book_and_prints_on_the_live_readers
         server.shutdown()
     rest.shutdown()
 
-    # What the venue saw: the listed perpetuals' streams on `/stream` alone,
+    # What the venue saw: the listed perpetuals' streams on `/public/stream` alone,
     # the stock perpetual never, a hundred streams a frame at most, and no
     # connection's frames closer than the venue's ten a second allow.
     paths = {path for path, _, _ in venue.requests}
-    assert paths == {"/stream"}
+    assert paths == {"/public/stream"}
     subscribed = {stream for _, _, message in venue.requests for stream in message["params"]}
     assert subscribed == {f"{pair}@{kind}" for pair in ("btcusdt", "ethusdt", "goneusdt") for kind in ("bookTicker", "trade")}
     assert all(len(message["params"]) <= 100 for _, _, message in venue.requests)
@@ -287,9 +287,9 @@ def test_binance_shards_carry_one_path_each_and_live_adds_stay_on_their_path(
         ["ethusdt@ticker"],
     ]
     assert [recorder.adapter.connection_url(plan) for plan in plans] == [
-        "wss://fstream.binance.com/stream",
+        "wss://fstream.binance.com/public/stream",
         "wss://fstream.binance.com/market/stream",
-        "wss://fstream.binance.com/stream",
+        "wss://fstream.binance.com/public/stream",
         "wss://fstream.binance.com/market/stream",
     ]
 

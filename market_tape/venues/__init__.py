@@ -19,6 +19,21 @@ a test's fake) without them records as before:
 - `chain_reset(topics)`: called on the writer thread, in tape order, before
   the first frame a (re)subscribe of those `rest_based_topics` can bring.
 - `lane_status()`: a small dict of the side lanes' health for `status.json`.
+- `take_tables(tables)`: `fetch_tables`' answer, for a venue whose frames can
+  only be read beside it (Lighter names a market by number). The recorder
+  journals the tables for such an adapter and a rebuild hands them back.
+- `rows_stand_alone = True`: a row says what its frame says and nothing of the
+  frames before it, a change's `sequence_gap` and `previous_*` aside, so of two
+  links' identical frames the second need not be read.
+- `rebase_book(row)`: with two links, the merged book lost its chain at `row`:
+  fetch the snapshot of a `rest_based_topics` book.
+- `messages_per_minute`: the venue's limit on the messages one address sends
+  it; every shard then keeps one schedule (`market_tape/recorder/shard.py`).
+- `topics_per_message`: how many topics one message names, when that is not
+  ten: the hourly re-anchor drops and re-takes that many together.
+- `overdue_topics(seconds)`: topics asked for that long ago and not answered,
+  for a venue whose refusal does not say which topic it refused; they are
+  asked for again.
 """
 
 from __future__ import annotations
