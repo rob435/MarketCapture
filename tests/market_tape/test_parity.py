@@ -1,0 +1,136 @@
+"""`market_tape.parity`: a day of ours against Tardis's file of it."""
+
+from __future__ import annotations
+
+import gzip
+from pathlib import Path
+
+import pytest
+
+from market_tape.parity import ParityError, compare, compare_file, main, number
+from market_tape.tardis import COLUMNS
+
+DAY = "2026-12-01"
+T0 = 1_796_083_200_000_000  # 2026-12-01T00:00:00Z in µs
+
+
+def write(root: Path, data_type: str, rows: list[str], symbol: str = "BTCUSDT", header: str | None = None) -> None:
+    path = root / "bybit" / data_type / DAY / f"{symbol}.csv.gz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = header if header is not None else ",".join(COLUMNS[data_type])
+    body = "".join(f"bybit,{symbol},{row}\n" for row in rows)
+    path.write_bytes(gzip.compress(f"{text}\n{body}".encode() if text else b""))
+
+
+def trade(ident: str, at: int = 0, price: str = "1.5", amount: str = "2", side: str = "buy", late: int = 40) -> str:
+    return f"{T0 + at},{T0 + at + late * 1000},{ident},{side},{price},{amount}"
+
+
+def one(tmp_path: Path, data_type: str, ours: list[str], theirs: list[str], **options):
+    write(tmp_path / "ours", data_type, ours)
+    write(tmp_path / "theirs", data_type, theirs)
+    return compare_file(tmp_path / "ours", tmp_path / "theirs", "bybit", data_type, DAY, "BTCUSDT", **options)
+
+
+def test_numbers_are_compared_as_decimals() -> None:
+    assert number("1.0500") == number("1.05") == "1.05"
+    assert number("100") == "100" and number("100.0") == "100"
+    assert number("1e-7") == number("0.0000001")
+    assert number("-0.0") == "0" and number("") == ""
+    assert number("0.12345678901234567891") != number("0.1234567890123457")
+
+
+def test_equal_trades_pass_whatever_their_spelling_and_receipt(tmp_path: Path) -> None:
+    ours = [trade("a", late=45), trade("b", 10, price="1.50")]
+    result = one(tmp_path, "trades", ours, [trade("a"), trade("b", 10)])
+    assert result.passed and (result.matched, result.missing, result.extra, result.differ) == (2, 0, 0, 0)
+    assert result.later_ms == 2.5 and result.lag_ms == (42.5, 40.0)
+
+
+def test_a_missing_trade_fails_and_names_its_hour(tmp_path: Path) -> None:
+    late = 5 * 3_600_000_000
+    theirs = [trade("a"), trade("b", late), trade("b", late)]
+    result = one(tmp_path, "trades", [trade("a"), trade("c")], theirs)
+    assert not result.passed and result.why == "1 missing"
+    assert (result.theirs, result.missing, result.extra, result.missing_hours) == (2, 1, 1, {"05": 1})
+    assert one(tmp_path, "trades", [trade("a")], theirs, tolerance=0.5).passed
+
+
+def test_a_different_value_or_a_repeated_id_of_ours_fails_at_any_tolerance(tmp_path: Path) -> None:
+    assert one(tmp_path, "trades", [trade("a", price="1.51")], [trade("a")], tolerance=1.0).why == "1 differ"
+    assert one(tmp_path, "trades", [trade("a"), trade("a")], [trade("a")], tolerance=1.0).why == "1 differ"
+
+
+def test_equal_liquidations_are_counted(tmp_path: Path) -> None:
+    result = one(tmp_path, "liquidations", [trade("")], [trade(""), trade("")])
+    assert (result.matched, result.missing, result.passed) == (1, 1, False)
+
+
+def test_a_ticker_is_compared_by_what_each_stamp_ended_on(tmp_path: Path) -> None:
+    def row(at: int, oi: str) -> str:
+        return f"{T0 + at},{T0 + at + 9},{T0},0.0001,,{oi},1,1,1"
+
+    assert one(tmp_path, "derivative_ticker", [row(1, "4"), row(1, "5")], [row(1, "5.0")]).passed
+    result = one(tmp_path, "derivative_ticker", [row(1, "5")], [row(1, "6")])
+    assert result.why == "1 differ" and "open_interest 5/6" in result.examples[0]
+
+
+def book(at: int, snapshot: bool, *levels: tuple[str, str, str]) -> list[str]:
+    flag = "true" if snapshot else "false"
+    return [f"{T0 + at},{T0 + at + 5},{flag},{side},{price},{amount}" for side, price, amount in levels]
+
+
+def test_books_are_compared_by_the_book_they_build(tmp_path: Path) -> None:
+    base = book(0, True, ("bid", "9", "1"), ("bid", "8", "1"), ("ask", "10", "1"))
+    split = [*base, *book(1, False, ("bid", "9", "0")), *book(2, False, ("bid", "8", "3")), *book(30_000_000, False, ("ask", "11", "1"))]
+    joined = [*base, *book(2, False, ("bid", "9", "0"), ("bid", "8", "3.0")), *book(30_000_000, False, ("ask", "11", "1"))]
+    result = one(tmp_path, "incremental_book_L2", split, joined)
+    assert result.passed and result.matched >= 3 and result.differ == 0
+
+    lost = [*base, *book(2, False, ("bid", "8", "3")), *book(30_000_000, False, ("ask", "11", "1"))]
+    result = one(tmp_path, "incremental_book_L2", lost, joined)
+    assert not result.passed and result.differ == result.matched and "bid 1" in result.examples[0]
+
+
+def test_a_snapshot_replaces_the_book(tmp_path: Path) -> None:
+    theirs = [*book(0, True, ("bid", "9", "1")), *book(1, False, ("bid", "7", "1")), *book(2, True, ("bid", "8", "1"))]
+    assert one(tmp_path, "incremental_book_L2", book(2, True, ("bid", "8", "1")), theirs).passed
+
+
+def test_our_book_ending_early_is_missing(tmp_path: Path) -> None:
+    base = book(0, True, ("bid", "9", "1"))
+    result = one(tmp_path, "incremental_book_L2", base, [*base, *book(60_000_000, False, ("bid", "8", "1"))])
+    assert result.missing > 0 and not result.passed
+
+
+def test_a_file_we_lack_fails_unless_tardis_s_is_empty(tmp_path: Path) -> None:
+    write(tmp_path / "theirs", "trades", [trade("a")])
+    (result,) = compare(tmp_path / "ours", tmp_path / "theirs", "bybit", [DAY], types=["trades"])
+    assert not result.passed and result.why == "we have no file"
+    write(tmp_path / "theirs", "trades", [], header="")
+    (result,) = compare(tmp_path / "ours", tmp_path / "theirs", "bybit", [DAY], types=["trades"])
+    assert result.passed and result.why == "both empty"
+
+
+def test_a_malformed_file_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ParityError, match="header"):
+        write(tmp_path / "ours", "trades", [], header="a,b")
+        write(tmp_path / "theirs", "trades", [trade("a")])
+        list(compare(tmp_path / "ours", tmp_path / "theirs", "bybit", [DAY], types=["trades"]))
+    with pytest.raises(ParityError, match="cells"):
+        one(tmp_path, "trades", ["1,2"], [trade("a")])
+    with pytest.raises(ParityError, match="no file"):
+        list(compare(tmp_path, tmp_path / "theirs", "okex-swap", [DAY]))
+
+
+def test_the_command_exits_by_the_verdict(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    write(tmp_path / "ours", "trades", [trade("a")])
+    write(tmp_path / "theirs", "trades", [trade("a")])
+    arguments = [str(tmp_path / "ours"), str(tmp_path / "theirs"), "--exchange", "bybit", "--days", DAY, "--types", "trades"]
+    assert main(arguments) == 0
+    write(tmp_path / "theirs", "trades", [trade("a"), trade("b")], symbol="ETHUSDT")
+    assert main([*arguments, "--jobs", "2"]) == 1
+    assert "1 of 2 files pass" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as refused:
+        main([*arguments[:-1], "nonsense"])
+    assert refused.value.code == 2
