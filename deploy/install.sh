@@ -7,13 +7,15 @@
 #
 #   --tapes A,B            the tapes this host records, each a deploy/capture/<tape>.toml
 #   --start                start them, or restart those that run anything older, and wait until rows land
-#   --remote-base R:PATH   the rclone folder they are shipped to (default storagebox:market-tape)
+#   --remote-base R:PATH   the rclone folder they are shipped to (default: the one this host ships to
+#                          already, or storagebox:market-tape)
 #   --no-remote            keep them on this host: nothing is packed or uploaded
 #   --dry-run              print every step and take none
 #
 # No tape is enabled or restarted whose `market-tape preflight` FAILs, and the
 # packing timer only once the remote passes its own. What /etc/market-capture
-# already holds is never overwritten. Exit 0 says all that was asked for is in
+# already holds is never overwritten, and a unit someone edited is kept beside the
+# one that replaces it. Exit 0 says all that was asked for is in
 # place; 1 that something is left, which the last lines name; 2 a wrong call.
 set -euo pipefail
 shopt -s inherit_errexit
@@ -27,7 +29,7 @@ repository=https://github.com/rob435/MarketCapture
 python=$home/.venv/bin/python
 user=market-capture
 
-tapes=() start="" remote_base=storagebox:market-tape dry=""
+tapes=() start="" ships=yes remote_base="" dry=""
 # What a person has to do before all of it is in place, and what one should know.
 left=() notes=()
 
@@ -115,7 +117,7 @@ read_arguments() {
         case $1 in
             --tapes) IFS=, read -ra tapes <<<"${2:-}" && shift ;;
             --remote-base) remote_base=${2:?it names an rclone folder} && shift ;;
-            --no-remote) remote_base="" ;;
+            --no-remote) ships="" ;;
             --start) start=yes ;;
             --dry-run) dry=yes ;;
             *) usage "no such argument: $1" ;;
@@ -123,6 +125,18 @@ read_arguments() {
         shift
     done
     ((${#tapes[@]})) || usage "name the tapes this host records: --tapes bybit-linear,binance-usdm"
+    if [[ -z $ships ]]; then remote_base=""; else remote_base=${remote_base:-$(shipped_to)}; fi
+}
+
+# The remote the host ships to already, as its pack unit and then the drop-ins over it name one:
+# an archive is not split in two because a run did not say where it is.
+shipped_to() {
+    local pack=$units/market-tape-pack.service said
+    said=$(
+        cat "$pack" "$pack".d/*.conf 2>/dev/null |
+            sed -nE 's/^Environment="?REMOTE_BASE=([^"]+)"?$/\1/p; s/^[^#]*--remote-base ([^ $\\]+).*/\1/p' | tail -n 1
+    ) || true
+    echo "${said:-storagebox:market-tape}"
 }
 
 check_host() {
@@ -216,13 +230,33 @@ EOF
     [[ -z $said ]] || notes+=("$said")
 }
 
+# A unit here that no version of this repository ever shipped is someone's own work: kept, and said.
+keep_edited() {
+    local unit name
+    for unit in "$home"/deploy/systemd/*; do
+        name=${unit##*/}
+        if [[ ! -e $units/$name ]] || cmp -s "$unit" "$units/$name"; then continue; fi
+        if git -C "$home" rev-list --objects HEAD -- "deploy/systemd/$name" | grep "^$(git hash-object "$units/$name") " >/dev/null; then continue; fi
+        run cp -p --backup=numbered "$units/$name" "$units/$name.edited"
+        notes+=("$name was edited on this host and is this version's again: what was there is in $units/$name.edited; put what you changed into a drop-in, systemctl edit $name, which no install touches")
+    done
+}
+
 install_units() {
-    local tape shipped="" sampled="" roots=""
+    local tape held shipped="" sampled="" roots=""
     step "units"
+    keep_edited
     run install -m 0644 "$home"/deploy/systemd/*.service "$home"/deploy/systemd/*.timer "$units/"
     for tape in "${tapes[@]}"; do
         shipped+=" --tape $tape=$state/$tape"
         sampled+=" --status ${tape%%-*}=$state/$tape/status.json"
+        roots+=" -$state/$tape"
+    done
+    # A tape no longer recorded may hold hours that have not shipped.
+    for held in "$state"/*/manifest.jsonl; do
+        tape=$(basename "${held%/*}")
+        [[ -e $held && " ${tapes[*]} " != *" $tape "* ]] || continue
+        shipped+=" --tape $tape=$state/$tape"
         roots+=" -$state/$tape"
     done
     drop_in market-tape-metrics.service "Environment=\"RECORDERS=${sampled# }\""

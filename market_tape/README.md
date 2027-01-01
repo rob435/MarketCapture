@@ -4,7 +4,7 @@ Records one venue's public market data per process, compresses it, ships hourly 
 
 ## 1. Commands
 
-`python -m market_tape --help` (verbs, `SOURCE` forms) and `<verb> --help`. Deployed invocations, capture host, put there by `deploy/install.sh`: `deploy/systemd/market-capture-bybit.service`, `market-capture-binance.service` and `market-capture@<tape>.service` (`record`, one venue each), `market-tape-pack.service` (`pack` of the host's tapes, hourly at :10, `--keep-hours 6`), `market-tape-metrics.service` (`metrics`, every minute: each `status.json` to the host record and the metrics sink). A host that reads tape but records none runs `fetch` for the hours it wants.
+`python -m market_tape --help` (verbs, `SOURCE` forms) and `<verb> --help`. Deployed invocations, capture host, put there by `deploy/install.sh`: `deploy/systemd/market-capture-bybit.service`, `market-capture-binance.service` and `market-capture@<tape>.service` (`record`, one venue each), `market-tape-pack.service` (`pack` of the host's tapes, hourly at :10, `KEEP_HOURS=6`), `market-tape-metrics.service` (`metrics`, every minute: each `status.json` to the host record and the metrics sink). A host that reads tape but records none runs `fetch` for the hours it wants.
 
 | Verb | Contract |
 | :--- | :--- |
@@ -94,7 +94,7 @@ Shared by `market_tape/venues/binance.py` (adapter and `DepthSnapshotLane`), `ma
 
 ### Storage box
 
-`<remote-base>/<tape>/YYYY/MM/DD/<day>T<HH>Z.tar` (any rclone remote that hashes; `deploy/rclone.conf.example`, installed at `/etc/market-capture/rclone.conf`; `--remote-base storagebox:market-tape` in `deploy/systemd/market-tape-pack.service`), tapes `bybit-linear` and `binance-usdm`, each tar beside its index `<day>T<HH>Z.tar.index.json` (`market_tape/pack.py::build_index`). Upload, proof and the box ledger: `market_tape/pack.py` docstring; only the current box's rows in `<state-dir>/uploaded-tapes.jsonl` license the sliding window's deletes.
+`<remote-base>/<tape>/YYYY/MM/DD/<day>T<HH>Z.tar` (any rclone remote that hashes; `deploy/rclone.conf.example`, installed at `/etc/market-capture/rclone.conf`; `REMOTE_BASE` in `deploy/systemd/market-tape-pack.service` and its `tapes.conf` drop-in), tapes `bybit-linear` and `binance-usdm`, each tar beside its index `<day>T<HH>Z.tar.index.json` (`market_tape/pack.py::build_index`). Upload, proof and the box ledger: `market_tape/pack.py` docstring; only the current box's rows in `<state-dir>/uploaded-tapes.jsonl` license the sliding window's deletes.
 
 ### Fetch
 

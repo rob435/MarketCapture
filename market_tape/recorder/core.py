@@ -42,6 +42,7 @@ the other drops.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import faulthandler
 import functools
@@ -1671,7 +1672,9 @@ class Recorder:
 
 def run(config: CaptureConfig, *, root: Path | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    # The watchdog ends a hung recorder with SIGABRT: where each thread stood goes to the log first.
-    faulthandler.enable()
+    # The watchdog ends a hung recorder with SIGABRT: where each thread stood goes to the log first,
+    # where there is one (a closed stderr has nowhere to put it).
+    with contextlib.suppress(RuntimeError, ValueError, OSError):
+        faulthandler.enable()
     Recorder(config, root=root).run()
     return 0

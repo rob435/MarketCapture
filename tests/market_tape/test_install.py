@@ -5,6 +5,7 @@ for, and the recorder, the preflight and the units its own."""
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -19,13 +20,14 @@ from tests.market_tape.fake_bybit import FakeBybit
 
 REPO = Path(__file__).resolve().parents[2]
 INSTALL = REPO / "deploy" / "install.sh"
-#: What each stand-in does, past saying that it was called. `git` knows the version checked out, and nothing else.
+GIT = str(shutil.which("git"))
+#: What each stand-in does, past saying that it was called.
 TOOLS = {
     "apt-get": "",
     "useradd": "",
     "chronyc": "echo D8EF230C,time4.google.com,2,1798786800.1,0.000012,0,0,0,0,0,0,0,64,Normal",
     "dpkg-query": "echo installed",
-    "git": 'case "$*" in *rev-parse*) cat "$FAKE_COMMIT" ;; esac',
+    "git": f'exec {GIT} "$@"',
     "install": 'kept=(); while (($#)); do case $1 in -o | -g) shift ;; *) kept+=("$1") ;; esac; shift; done; exec /usr/bin/install "${kept[@]}"',
     "runuser": 'while [[ $1 != -- ]]; do shift; done; shift; exec "$@"',
     "ssh-keygen": 'for key; do :; done; echo private >"$key"; echo "ssh-ed25519 THE-KEY" >"$key.pub"',
@@ -49,14 +51,15 @@ class Host:
             "PATH": f"{directory / 'tools'}{os.pathsep}{os.environ['PATH']}",
             "PYTHONPATH": str(REPO),
             "FAKE_UNITS": str(self.units),
-            "FAKE_COMMIT": str(directory / "commit"),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            **{f"GIT_{who}_{what}": "host@localhost" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")},
             "RCLONE_BIN": str(fake_rclone.install(directory)),
             "FAKE_REMOTE_DIR": str(directory / "remote"),
             "FAKE_RCLONE_LOG": str(directory / "rclone.log"),
         }
         for made in (self.units, directory / "tools", directory / "remote"):
             made.mkdir()
-        self.version("one")
         for name, does in TOOLS.items():
             self.tool(name, does)
 
@@ -65,8 +68,13 @@ class Host:
         path.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "{name} $*" >>{self.log}\n{does}\n', encoding="utf-8")
         path.chmod(0o755)
 
-    def version(self, commit: str) -> None:
-        (self.directory / "commit").write_text(commit, encoding="utf-8")
+    def version(self, name: str) -> None:
+        """Check out a version whose units are not the last one's."""
+
+        for unit in (self.home / "deploy" / "systemd").iterdir():
+            unit.write_text(f"{unit.read_text(encoding='utf-8')}# version {name}\n", encoding="utf-8")
+        for arguments in (("add", "deploy/systemd"), ("commit", "--quiet", "--message", name)):
+            subprocess.run([GIT, "-C", str(self.home), *arguments], env=self.env, check=True)
 
     def moved(self, text: str) -> str:
         for there, here in (
@@ -89,6 +97,8 @@ class Host:
                 copy.parent.mkdir(parents=True, exist_ok=True)
                 copy.write_text(self.moved(path.read_text(encoding="utf-8")), encoding="utf-8")
                 copy.chmod(path.stat().st_mode)
+        subprocess.run([GIT, "init", "--quiet", str(self.home)], env=self.env, check=True)
+        self.version("one")
         (self.directory / "os-release").write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
         python = self.home / ".venv" / "bin" / "python"
         python.parent.mkdir(parents=True)
@@ -102,6 +112,13 @@ class Host:
     def pid(self, unit: str) -> int | None:
         path = self.units / f"{unit}.pid"
         return int(path.read_text()) if path.exists() else None
+
+    def setting(self, name: str) -> str:
+        """One of the pack unit's, as the script's drop-in has it."""
+
+        lines = (self.units / "market-tape-pack.service.d" / "tapes.conf").read_text(encoding="utf-8").splitlines()
+        (found,) = [line for line in lines if name in line]
+        return found
 
     def enabled(self) -> set[str]:
         return {path.name for path in self.units.glob("*.wants/*")}
@@ -224,6 +241,75 @@ def test_a_recorder_that_runs_outlives_a_version_that_fails_its_preflight(host: 
     assert done.returncode == 1 and "goes on as it was started" in left(done)[0]
     assert host.pid(bybit) == running and "market-tape-pack.timer" not in host.enabled()
     assert not (host.conf / "rclone.conf").exists()
+
+
+@pytest.fixture
+def recordable(host: Host) -> Iterator[Host]:
+    """One whose Bybit tape passes its preflight, and whose remote takes what it is given."""
+
+    host.check_out()
+    with FakeBybit() as venue:
+        venue.config(host.home / "deploy/capture/bybit-linear.toml")
+        yield host
+
+
+def notes(done: subprocess.CompletedProcess[str]) -> list[str]:
+    return [line.removeprefix("note: ") for line in done.stdout.splitlines() if line.startswith("note: ")]
+
+
+def test_a_run_that_names_no_remote_ships_to_the_one_the_last_run_named(recordable: Host) -> None:
+    host = recordable
+    assert host.install("--tapes", "bybit-linear").returncode == 0
+    assert host.setting("REMOTE_BASE") == 'Environment="REMOTE_BASE=storagebox:market-tape"'
+    assert host.install("--tapes", "bybit-linear", "--remote-base", "theirs:deep/tape").returncode == 0
+    done = host.install("--tapes", "bybit-linear")
+    assert done.returncode == 0 and host.setting("REMOTE_BASE") == 'Environment="REMOTE_BASE=theirs:deep/tape"'
+    assert "ok   remote: theirs:deep/tape" in done.stdout
+    # A while without shipping is no reason to forget where to.
+    assert host.install("--tapes", "bybit-linear", "--no-remote").returncode == 0
+    assert host.install("--tapes", "bybit-linear").returncode == 0
+    assert host.setting("REMOTE_BASE") == 'Environment="REMOTE_BASE=theirs:deep/tape"'
+
+
+def test_what_a_person_wrote_into_a_unit_is_kept_beside_it_and_said(recordable: Host) -> None:
+    host = recordable
+    shipped = host.home / "deploy" / "systemd"
+    shutil.copytree(shipped, host.units, dirs_exist_ok=True)
+    pack = host.units / "market-tape-pack.service"
+    by_hand = pack.read_text(encoding="utf-8").replace("--remote-base ${REMOTE_BASE}", "--remote-base theirs:deep/tape")
+    by_hand = re.sub(r"--keep-hours \S+", "--keep-hours 72", by_hand)
+    pack.write_text(by_hand, encoding="utf-8")
+    host.version("two")
+
+    done = host.install("--tapes", "bybit-linear")
+    assert done.returncode == 0, done.stdout + done.stderr
+    # The other units were another version's as it was shipped: replaced, and nothing to say.
+    (said,) = [note for note in notes(done) if ".edited" in note]
+    assert said.startswith("market-tape-pack.service was edited") and "systemctl edit market-tape-pack.service" in said
+    assert [path.name for path in host.units.glob("*.edited*")] == ["market-tape-pack.service.edited"]
+    assert (host.units / "market-tape-pack.service.edited").read_text(encoding="utf-8") == by_hand
+    assert pack.read_text(encoding="utf-8") == (shipped / pack.name).read_text(encoding="utf-8")
+    # Where the hours already are is not for a note to mend.
+    assert host.setting("REMOTE_BASE") == 'Environment="REMOTE_BASE=theirs:deep/tape"'
+
+    assert not [note for note in notes(host.install("--tapes", "bybit-linear")) if ".edited" in note], "said once"
+    pack.write_text("edited again", encoding="utf-8")
+    assert [note for note in notes(host.install("--tapes", "bybit-linear")) if ".edited" in note]
+    kept = {path.read_text(encoding="utf-8") for path in host.units.glob("*.edited*")}
+    assert kept == {by_hand, "edited again"}
+
+
+def test_a_tape_no_longer_recorded_goes_on_being_shipped(recordable: Host) -> None:
+    host = recordable
+    for root, holds in (("okx-swap", "manifest.jsonl"), ("receipts", "pack.last-success")):
+        (host.state / root).mkdir(parents=True)
+        (host.state / root / holds).touch()
+    assert host.install("--tapes", "bybit-linear").returncode == 0
+    tapes = f"--tape bybit-linear={host.state}/bybit-linear --tape okx-swap={host.state}/okx-swap"
+    assert host.setting("TAPES") == f'Environment="TAPES={tapes}"'
+    assert host.setting("ReadWritePaths") == f"ReadWritePaths=-{host.state}/bybit-linear -{host.state}/okx-swap"
+    sampled = (host.units / "market-tape-metrics.service.d" / "tapes.conf").read_text(encoding="utf-8")
+    assert "okx" not in sampled, "a recorder that is not there is sampled as absent every minute"
 
 
 def test_a_python_too_old_is_said_with_what_to_do(host: Host) -> None:

@@ -135,6 +135,21 @@ def test_the_recorder_says_it_is_up_then_that_it_lives_then_that_it_stops(runnin
     assert "WATCHDOG=1" not in running.systemd.heard(0.5), "a recorder that stops has nothing to promise"
 
 
+def test_a_recorder_started_with_no_stderr_records(tmp_path: Path, venue: FakeBybit) -> None:
+    root = tmp_path / "bybit-linear"
+    command = [sys.executable, "-m", "market_tape", "record", "--config", str(venue.config(tmp_path / "c.toml")), "--root", str(root)]
+    environment = {**os.environ, "PYTHONPATH": str(Path(record.__file__).resolve().parents[1])}
+    process = subprocess.Popen(["sh", "-c", 'exec "$@" 2>&-', "sh", *command], env=environment, start_new_session=True)
+    try:
+        status = root / "status.json"
+        wait_until(lambda: process.poll() is not None or status.exists() and json.loads(status.read_text())["written_rows"] > 0)
+        process.terminate()
+        assert process.wait(30.0) == 0
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+
 def test_a_writer_that_hangs_is_not_vouched_for_and_one_that_goes_on_is(running: Running) -> None:
     assert beats(running)
     wait_until(lambda: running.status()["written_rows"] > 0)

@@ -102,7 +102,7 @@ sudo /opt/market-capture/deploy/install.sh --tapes bybit-linear,binance-usdm --s
 sudo git -C /opt/market-capture pull --ff-only && sudo /opt/market-capture/deploy/install.sh --tapes bybit-linear,binance-usdm --start
 ```
 
-[`deploy/install.sh`](deploy/install.sh) installs the packages, the user, the clock's servers, the venv and the units, asks [`market-tape preflight`](market_tape/preflight.py) of each tape whether it can be recorded here, enables the ones that pass and, with `--start`, starts them and waits until each one's `status.json` shows rows landing and none dropped. `--dry-run` prints every step and takes none; `--no-remote` ships nothing; `--remote-base REMOTE:PATH` names another store than `storagebox:market-tape`. It can be run again at any time: a recorder already on this version is not restarted, and nothing under `/etc/market-capture` is overwritten.
+[`deploy/install.sh`](deploy/install.sh) installs the packages, the user, the clock's servers, the venv and the units, asks [`market-tape preflight`](market_tape/preflight.py) of each tape whether it can be recorded here, enables the ones that pass and, with `--start`, starts them and waits until each one's `status.json` shows rows landing and none dropped. `--dry-run` prints every step and takes none; `--no-remote` ships nothing; `--remote-base REMOTE:PATH` names another store than `storagebox:market-tape`, and a later run without it ships to the same one. It can be run again at any time: a recorder already on this version is not restarted, nothing under `/etc/market-capture` is overwritten, and a tape no longer named goes on being shipped as long as its root is there.
 
 It exits 0 when all that was asked for is in place, and otherwise ends with what is `left for you`. On a new host that is the store: put its host and user into `/etc/market-capture/rclone.conf`, have it take `/etc/market-capture/storagebox_ed25519.pub`, and run the command again. The recorders run meanwhile; nothing is packed or shipped until the remote has taken a file, stated its MD5 and deleted it. Ubuntu 22.04's Python is 3.10, which the recorder does not run on: the script says so, and takes a newer one once there is one (`ppa:deadsnakes/ppa`, `python3.12-venv`). `deploy/chrony.conf` names servers near Singapore; elsewhere put the nearest stratum 1 in `/etc/chrony/chrony.conf`, which is then yours and kept.
 
@@ -122,9 +122,20 @@ The tapes are the configs in [`deploy/capture/`](deploy/capture). [`bybit-linear
 | `market-tape-pack.timer` | hourly at :10 | `pack` of every tape to the remote, keeping 6 shipped hours locally; a tape with no root is skipped |
 | `market-tape-metrics.timer` | every minute | `metrics`: each `status.json` appended to `/var/lib/market-capture/metrics/` and pushed as line protocol when `/etc/market-capture/metrics.env` names a sink |
 
-systemd restarts a recorder that exits, and one that hangs: each tells it that its writer and reader still move ([`market_tape/recorder/notify.py`](market_tape/recorder/notify.py)), and 15 minutes of silence end it with every thread's stack in the journal. A venue that is down is not a hang. Which tapes the last two units serve is in their `tapes.conf` drop-ins, which `install.sh` writes; `--keep-hours` and the roots are their `ExecStart` arguments.
+systemd restarts a recorder that exits, and one that hangs: each tells it that its writer and reader still move ([`market_tape/recorder/notify.py`](market_tape/recorder/notify.py)), and 15 minutes of silence end it with every thread's stack in the journal. A venue that is down is not a hang. Which tapes the last two units serve, and where to, is in their `tapes.conf` drop-ins, which `install.sh` writes.
 
-What of this has run, and where (2027-01-01): `install.sh`, the units, the watchdog, the upgrade from units without one, and the packing over SFTP ran under Ubuntu 24.04's own systemd 255, chrony 4.5 and rclone 1.60 in a container, against a local stand-in for the venue and an OpenSSH box. `preflight` ran against the live streams of all six venues, through a proxy, from a region where Bybit's and Binance's REST refuse. Not yet run: a host of its own, Ubuntu 22.04, a real NTP server behind `chronyc waitsync`, a Hetzner Storage Box, and a whole-universe recorder under the watchdog.
+A setting of this host's own goes into a drop-in, never into a unit file, which every install replaces. To keep three days of shipped hours on the disk, or to give a recorder more memory:
+
+```bash
+sudo systemctl edit market-tape-pack.service       # [Service]
+                                                   # Environment=KEEP_HOURS=72
+sudo systemctl edit market-capture-bybit.service   # [Service]
+                                                   # MemoryMax=6G
+```
+
+A unit that was edited in place, as this README once said to, is kept beside the new one as `<unit>.edited` and named in the script's last lines; a remote written into it is carried over.
+
+What of this has run, and where (2027-01-01): `install.sh`, the units, the watchdog, the upgrade from units without one, and the packing over SFTP ran under Ubuntu 24.04's own systemd 255, chrony 4.5 and rclone 1.60 in a container, against a local stand-in for the venue and an OpenSSH box. What `install.sh` has learnt since (the remembered remote, an edited unit kept, a root no longer recorded) ran on the tests' stand-in for a host alone. `preflight` ran against the live streams of all six venues, through a proxy, from a region where Bybit's and Binance's REST refuse. Not yet run: a host of its own, Ubuntu 22.04, a real NTP server behind `chronyc waitsync`, a Hetzner Storage Box, and a whole-universe recorder under the watchdog.
 
 ## Tests
 

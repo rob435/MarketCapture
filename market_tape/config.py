@@ -190,6 +190,10 @@ LIVE_KINDS = RANKED_KINDS + STICKY_KINDS
 SNAPSHOT_CADENCES = ("day", "hour")
 REDUNDANCY = (1, 2)
 DEFAULT_STICKY_HOURS = 48.0
+#: The units' `WatchdogSec` (`deploy/systemd/market-capture*.service`), and the longest status
+#: interval well inside it: a beat comes with each status, and two in a row may be missed.
+WATCHDOG_SECONDS = 900.0
+STATUS_INTERVAL_MAX_SECONDS = WATCHDOG_SECONDS / 3
 
 
 class ConfigError(ValueError):
@@ -746,4 +750,12 @@ def load_config(path: Path, *, base_dir: Path | None = None) -> CaptureConfig:
 
     with path.open("rb") as handle:
         data = tomllib.load(handle)
-    return parse_config(data, base_dir=(base_dir or Path.cwd()).resolve(), source_path=path.resolve())
+    config = parse_config(data, base_dir=(base_dir or Path.cwd()).resolve(), source_path=path.resolve())
+    if config.storage.status_interval_seconds > STATUS_INTERVAL_MAX_SECONDS:
+        # Of a config to record by: a journal's own (`parse_config`) is read whatever it says.
+        raise ConfigError(
+            f"storage.status_interval_seconds must be at most {STATUS_INTERVAL_MAX_SECONDS:g}: the recorder tells systemd's "
+            f"watchdog that it lives once an interval, and is restarted as hung after {WATCHDOG_SECONDS:g} s without "
+            "(WatchdogSec in deploy/systemd)"
+        )
+    return config

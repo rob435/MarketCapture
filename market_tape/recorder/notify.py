@@ -10,8 +10,9 @@ datagram socket `$NOTIFY_SOCKET` names. Run by hand there is none, and nothing i
 A hung maintainer says nothing either, and is restarted with the rest. A venue
 that is down, a disk that is full and a queue that is draining all leave the
 writer and the reader moving: a restart mends none of them. The unit's
-`WatchdogSec` says how long a silence may last, and why: a config's
-`status_interval_seconds` has to stay well inside it.
+`WatchdogSec` says how long a silence may last, and why; a config whose
+`status_interval_seconds` is not well inside it is refused
+(`market_tape/config.py::STATUS_INTERVAL_MAX_SECONDS`).
 """
 
 from __future__ import annotations
