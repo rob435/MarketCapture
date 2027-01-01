@@ -78,6 +78,7 @@ shift: on one link the stamps never step back, which is the tape's sort key.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import faulthandler
 import fcntl
 import heapq
@@ -1396,7 +1397,9 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    faulthandler.enable()  # a watchdog's SIGABRT reaches the reader too, and it may be the one that hung
+    # A watchdog's SIGABRT reaches the reader too, and it may be the one that hung. As `record` does.
+    with contextlib.suppress(RuntimeError, ValueError, OSError):
+        faulthandler.enable()
     Reader(args.commands, args.events).run()
     return 0
 

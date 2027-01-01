@@ -25,12 +25,14 @@ Environment=REMOTE_BASE=storagebox:market-tape
 # --keep-hours is the local sliding window: a shipped hour's segments are
 # deleted from the recorder's root once it has been over this long. An hour
 # not in the ledger is never deleted here. `storagebox` is the remote's name in
-# the rclone config (deploy/rclone.conf.example).
+# the rclone config (deploy/rclone.conf.example). Another window is a drop-in's to
+# set (`systemctl edit market-tape-pack.service`): this file is every install's own.
+Environment=KEEP_HOURS=6
 ExecStart=/opt/market-capture/.venv/bin/python -m market_tape pack $TAPES \
     --remote-base ${REMOTE_BASE} \
     --state-dir /var/lib/market-capture/pack \
     --stamp-file /var/lib/market-capture/receipts/pack.last-success \
-    --keep-hours 6
+    --keep-hours ${KEEP_HOURS}
 KillMode=control-group
 # No run deadline: an hour's tar grows with the market, and a run killed
 # mid-upload keeps nothing of it, so a deadline one hour cannot meet would fail

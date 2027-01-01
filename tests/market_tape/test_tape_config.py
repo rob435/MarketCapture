@@ -196,6 +196,23 @@ def test_the_storage_and_cadence_dials_must_make_sense() -> None:
         hourly.tier("crowded")
 
 
+def test_a_status_interval_the_watchdog_would_take_for_a_hang_is_refused(tmp_path: Path) -> None:
+    units = [path.read_text(encoding="utf-8") for path in sorted(ROOT.glob("deploy/systemd/market-capture*.service"))]
+    watchdogs = {float(seconds) for unit in units for seconds in re.findall(r"^WatchdogSec=(\d+)$", unit, re.MULTILINE)}
+    assert len(units) == 3 and watchdogs == {config_module.WATCHDOG_SECONDS}
+
+    path = tmp_path / "capture.toml"
+    for seconds, taken in ((30, True), (300, True), (301, False), (900, False)):
+        path.write_text(f"{MINIMAL}\n[storage]\nstatus_interval_seconds = {seconds}\n", encoding="utf-8")
+        if taken:
+            assert load_config(path).storage.status_interval_seconds == seconds
+            continue
+        with pytest.raises(ConfigError, match=r"status_interval_seconds must be at most 300.*watchdog.*900"):
+            load_config(path)
+        # An hour already recorded under such a config is rebuilt from it all the same.
+        assert parse(path.read_text(encoding="utf-8")).storage.status_interval_seconds == seconds
+
+
 def _with_universe(universe: str) -> str:
     return MINIMAL.replace('{ kind = "symbols", symbols = ["BTCUSDT"] }', universe)
 
