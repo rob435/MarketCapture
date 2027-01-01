@@ -35,7 +35,10 @@ row before, on a venue that names none itself.
 **The hour's anchor.** One re-subscribed book or ticker an hour is written, so
 the hour replays alone. From the subscribe until its answer the topic's rows
 from every link are held, then written up to the answer's place, the answer, and
-the rest: a round trip's delay on the tape, and no change lost.
+the rest: a round trip's delay on the tape, and no change lost. Bybit answers with
+a book some changes older than what it had sent, and sends those changes again:
+what is held goes first, then that book and them, so the tape holds them twice,
+each time in a whole chain.
 
 **A flagged change of a link** (`sequence_gap` from its adapter) still serves
 the merged book when its ids say why it was flagged: they name a row that link
@@ -738,7 +741,7 @@ class Book:
 
     __slots__ = (
         "merger", "what", "symbol", "names", "consecutive", "rest_based", "sides", "last", "cross", "epoch", "begun", "stamp", "sent",
-        "based", "anchor_hour", "awaited", "awaited_until", "answer", "slow", "epoch_stamp",
+        "based", "changes", "anchor_hour", "awaited", "awaited_until", "answer", "behind", "slow", "epoch_stamp",
         "written", "like",
     )
 
@@ -762,11 +765,15 @@ class Book:
         #: a message every link brings, and a quiet book's is sent again and again.
         self.sent = (0, -1, 0)
         self.based = False
+        #: The venue sends changes, not a whole book in every push.
+        self.changes = False
         self.anchor_hour = -1
         self.awaited: Side | None = None
         self.awaited_until = 0
         #: The awaited whole book, once it is here and waits for the changes before it.
         self.answer: Held | None = None
+        #: The answer is older than what its own link brought before it.
+        self.behind = False
         #: Something is held or awaited, or the book is broken: every row goes the long way.
         self.slow = True
         self.written = 0
@@ -846,6 +853,8 @@ class Book:
         if not side.held:
             side.at = side.epoch, side.position
         self._number(side, row, update, fresh=own or side.position is None)
+        if not snapshot:
+            self.changes = True
         if snapshot:
             side.flagged, side.usable, side.asked = False, True, False
         elif self.consecutive or not row["sequence_gap"]:
@@ -888,8 +897,13 @@ class Book:
 
         while True:
             if self.awaited is not None and self.answer is None:
-                self.answer = next((held for held in self.awaited.held if held.own), None)
-                if self.answer is None:
+                before = 0
+                for held in self.awaited.held:
+                    if held.own:
+                        self.answer, self.behind = held, before > held.key
+                        break
+                    before = held.key
+                else:
                     break
             ready: tuple[Side, Held] | None = None
             for side in self.sides.values():
@@ -942,12 +956,17 @@ class Book:
                 return True
             if not self.based:
                 return False
-            if update == self.last and held.own and self._anchor_due(held.row["local_receive_ts_ns"]):
+            # The answer waited for may be older than the book, whose changes since come again behind
+            # it; one to a subscribe before it may not, nor one of a stream with nothing behind it.
+            waited_for = held is self.answer and self.changes and not side.due
+            if (update == self.last and held.own or update < self.last and waited_for) and self._anchor_due(held.row["local_receive_ts_ns"]):
                 return True
             return None if update <= self.last else False
         chained = update == self.last + 1 if self.consecutive else held.previous == self.last and held.previous != 0
         if chained:
-            past = self.answer is not None and self.answer.epoch == held.epoch and update > self.answer.key
+            # An answer behind the book, or behind what stands before it, has no place ahead of this.
+            answer = self.answer
+            past = answer is not None and not self.behind and answer.epoch == held.epoch and self.last <= answer.key < update
             return held.usable and not past
         return None if update <= self.last else False
 

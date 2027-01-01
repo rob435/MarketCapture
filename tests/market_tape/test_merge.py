@@ -65,8 +65,10 @@ class Message:
 class Venue:
     """The venue's own sequence of one symbol's topics, and what a subscribe answers at any moment of it."""
 
-    def __init__(self, rng: random.Random, chain: str, seconds: float, *, restarts: tuple[int, ...] = ()) -> None:
+    def __init__(self, rng: random.Random, chain: str, seconds: float, *, restarts: tuple[int, ...] = (), behind: int = 0) -> None:
         self.chain = chain
+        #: How many changes old the book a subscribe brings may be; the venue then sends those again.
+        self.behind = behind
         self.messages: dict[str, list[Message]] = {name: [] for name in (BOOK, TOP, TRADES, TICKER, LIQUIDATIONS, CANDLES)}
         self.books: list[tuple[int, int, dict[float, str]]] = []
         self.tickers: list[tuple[int, int, Row]] = []
@@ -145,9 +147,11 @@ class Venue:
             return []  # a subscribe there brings the next push
         sent = at // MS * MS
         if topic == BOOK:
-            stamp, update, book = [state for state in self.books if state[0] <= at][-1]
+            states = [state for state in self.books if state[0] <= at]
+            place = max(0, len(states) - 1 - random.Random(at).randint(0, self.behind))
+            stamp, update, book = states[place]
             row = self.book(stamp // MS * MS, update, 0, [[str(price), size] for price, size in sorted(book.items())], True, 1)
-            return [row]
+            return [row, *(change for message in self.messages[BOOK][place : len(states) - 1] for change in message.rows)]
         if topic == TICKER:
             _, cross, values = [state for state in self.tickers if state[0] <= at][-1]
             return [self.ticker(sent, cross, values, "snapshot")]
@@ -726,6 +730,51 @@ def test_the_hour_s_anchor_costs_no_change() -> None:
     links.take(1, hour + 100, BOOK)
     assert links.bring(1, hour + 103, whole(12)) == [], "one an hour"
     assert ids(links.bring(0, hour + 104, change(12, 11), change(13, 12))) == [(13, False)]
+
+
+def test_an_anchor_older_than_the_book_breaks_no_chain() -> None:
+    """Bybit live, 2027-01-01T07:00: the book a re-subscribe brought was eight changes
+    behind what the link had brought before it, and the changes since came again."""
+
+    links = Links()
+    links.open(0, 0, BOOK)
+    links.open(1, 0, BOOK)
+    links.bring(0, 1, whole(20))
+    links.bring(1, 2, whole(20))
+    links.bring(0, 3, change(21, 20))
+    links.bring(1, 4, change(21, 20))
+    hour = HOUR // MS
+    links.take(0, hour, BOOK)
+    # On their way as the subscribe went out.
+    written = links.bring(0, hour + 1, change(22, 21)) + links.bring(1, hour + 2, change(22, 21)) + links.bring(1, hour + 3, change(23, 22))
+    for row in (whole(18), *(change(n, n - 1) for n in range(19, 24))):
+        written += links.bring(0, hour + 4, row)
+    written += links.bring(1, hour + 5, change(24, 23)) + links.bring(0, hour + 6, change(24, 23), change(25, 24))
+    assert ids(written) == [(n, False) for n in (22, 23, 18, 19, 20, 21, 22, 23, 24, 25)]
+    assert [row["kind"] for row in written].index(KIND_BOOK_SNAPSHOT) == 2
+    assert links.merger.asks == []
+
+
+@pytest.mark.parametrize("chain", [CHAIN_CONSECUTIVE, CHAIN_LINKED])
+def test_books_older_than_the_tape_leave_it_whole(chain: str) -> None:
+    for seed in range(SEEDS):
+        rng = random.Random(f"behind-{chain}-{seed}")
+        venue = Venue(rng, chain, 45.0, behind=12)
+        tape, _ = run(venue, two_links(rng, 45.0, overlap=True))
+        mine = of_topic(tape, BOOK)
+        assert not [row["update_id"] for row in mine if row["sequence_gap"]], f"seed {seed}"
+        book: dict[float, str] = {}
+        last = None
+        for row in mine:
+            if row["kind"] == KIND_BOOK_DELTA:
+                assert row["previous_update_id"] == last, f"seed {seed}"
+            book, last = apply(book, row), row["update_id"]
+        assert book == venue.books[-1][2], f"seed {seed}"
+        ids_of = {row["update_id"] for row in mine}
+        first = mine[0]["update_id"]
+        assert not [update for _, update, _ in venue.books if update > first and update not in ids_of], f"seed {seed}"
+        anchored = [row["local_receive_ts_ns"] // HOUR for row in mine if row["kind"] == KIND_BOOK_SNAPSHOT]
+        assert len(anchored) == len(set(anchored)), f"seed {seed}: one anchor an hour"
 
 
 def test_without_the_hourly_pass_a_subscribe_anchors_nothing() -> None:
