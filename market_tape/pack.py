@@ -588,6 +588,14 @@ def _shed_until(handle: IO[bytes], done: threading.Event) -> None:
         discard_file_cache(handle)
 
 
+def rclone_binary() -> str:
+    return os.environ.get("RCLONE_BIN") or "/usr/bin/rclone"
+
+
+def rclone_config() -> Path:
+    return Path(os.environ.get("RCLONE_CONFIG") or "/etc/market-capture/rclone.conf")
+
+
 class Rclone:
     def __init__(self, binary: str, config: Path) -> None:
         self.binary = binary
@@ -877,11 +885,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=24.0,
         help="local sliding window: a shipped hour's segments are deleted once it has been over this long",
     )
-    parser.add_argument("--rclone", default=os.environ.get("RCLONE_BIN") or "/usr/bin/rclone")
+    parser.add_argument("--rclone", default=rclone_binary())
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path(os.environ.get("RCLONE_CONFIG") or "/etc/market-capture/rclone.conf"),
+        default=rclone_config(),
         help="rclone config, read where it lies (default: $RCLONE_CONFIG, else the host's)",
     )
     parser.add_argument("--now", type=float, default=None, help="override the clock (tests)")

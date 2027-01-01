@@ -36,7 +36,7 @@ jobs:
         run: |
           python - <<'PY'
           import sys
-          import market_tape.__main__, market_tape.metrics, market_tape.pack, market_tape.record
+          import market_tape.__main__, market_tape.metrics, market_tape.pack, market_tape.preflight, market_tape.record
           loaded = sorted(name for name in ("google_crc32c", "numpy", "orjson", "polars") if name in sys.modules)
           assert not loaded, f"the recorder's install imported {loaded}"
           PY
