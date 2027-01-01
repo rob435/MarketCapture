@@ -58,12 +58,14 @@ A refused subscribe names no channel: `lane_status` counts the topics asked
 for and not answered. A server about to restart says `shutdown` and closes
 within seconds; the shard reconnects.
 
-Measured versus assumed: no websocket of the venue can be reached from where
-this was written. The channels follow the venue's reference (read 2026-12-26)
-and the engine that trades there (`engine/ec-lighter` of
-`liquidity-migration`); the REST reads were made against the venue. That a
-re-subscribe answers with a fresh book, and what a `subscribed/trade` lists,
-are that engine's word.
+Measured versus assumed: the channels follow the venue's reference (read
+2026-12-26) and the engine that trades there (`engine/ec-lighter` of
+`liquidity-migration`). Run live for a minute on 2027-01-01, twelve markets on
+two links: every frame was read, each link's books chained, and both links brought
+the same 408 prints. They cut the book apart all but always, as said above, and
+each stamps and samples `market_stats` for itself. Not compared with Tardis's
+client, which asks for the connection this region is refused. That a
+re-subscribe answers with a fresh book is that engine's word.
 """
 
 from __future__ import annotations
@@ -100,7 +102,9 @@ from market_tape.venues.lighter_rest import (
     tardis_instruments,
 )
 
-PUBLIC_WS = "wss://mainnet.zklighter.elliot.ai/stream"
+#: `readonly` is the venue's word for a connection that trades nothing, and the one it opens to
+#: an address in a region it does not serve (apidocs.lighter.xyz, "WebSocket", read 2027-01-01).
+PUBLIC_WS = "wss://mainnet.zklighter.elliot.ai/stream?readonly=true"
 #: The venue's cap per connection, and per IP over all of them.
 MAX_SUBSCRIPTIONS = 1_000
 #: The client messages the venue takes a minute from one IP.
@@ -634,4 +638,5 @@ SPEC = VenueSpec(
     tardis_exchange="lighter",
     tardis_book_depth=FULL_BOOK,
     tardis_instruments=tardis_instruments,
+    ticker_by_content=True,
 )

@@ -116,7 +116,7 @@ def test_no_connection_opens_until_the_market_table_is_read(caplog: pytest.LogCa
     with pytest.raises(ValueError, match="unknown channel"):
         rows(adapter, book("subscribed", 100, 100))
     adapter.take_tables(TABLES)
-    assert adapter.connection_url(["order_book/BTCUSDT"]) == "wss://mainnet.zklighter.elliot.ai/stream"
+    assert adapter.connection_url(["order_book/BTCUSDT"]) == "wss://mainnet.zklighter.elliot.ai/stream?readonly=true"
     # A name the venue does not list costs its own feed, and says so.
     with caplog.at_level(logging.WARNING):
         assert len(adapter.subscribe_messages(["order_book/NOPEUSDT", "order_book/ETHUSDT"])) == 1

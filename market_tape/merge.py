@@ -64,7 +64,7 @@ lags the other by more than `HOLD_SECONDS` while that one reconnects may land
 its rows late. One that lags by more than the memory is taken to repeat what the
 other brought, by the venue's stamps; a ticker without one (Hyperliquid's) is
 then written twice. A venue that cuts its book's changes differently for each
-connection (Lighter may, Hyperliquid may) has chains that meet only by chance:
+connection (Lighter does, Hyperliquid now and then) has chains that meet only by chance:
 the tape follows one link, and when that one drops, the other's book is taken
 again, a round trip of changes. A ticker known by its content alone, that one link
 missed and that comes back word for word within the memory, is taken for the
@@ -73,8 +73,9 @@ copy still owed.
 Measured on 2027-01-01, about a minute of two links each: Bybit, Binance and OKX
 send both the same messages (OKX 14,705 trades of 14,705). So do Bitget and
 Hyperliquid but for 2 % of `books1`, `bbo` and contexts, which each connection
-thins for itself. Only Bitget stamps a ticker by connection. Lighter was not
-reached. A `redundancy.legs[].only` in `status.json` that keeps
+thins for itself. Lighter sends both the same prints, cuts the book for each
+apart (1 % of its updates end at the same id) and samples its ticker for each.
+Bitget and Lighter stamp a ticker by connection. A `redundancy.legs[].only` in `status.json` that keeps
 growing while both are up says a venue has changed.
 """
 

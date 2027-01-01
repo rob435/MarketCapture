@@ -11,7 +11,7 @@ Records crypto-perpetual venues' public market data to an hourly tape on disk, s
 | Bitget USDT futures | `book:1000/50/5/1`, `trades`, `ticker`, `liquidations` |
 | Hyperliquid | `book:20/1`, `trades` with both wallets, `ticker`; it publishes no liquidations |
 
-Every venue but Lighter was recorded live on 2027-01-01 beside Tardis's own client, which read the same streams at the same time, and the two compared ([`market_tape/parity.py`](market_tape/parity.py)): on Bybit every trade, ticker, liquidation, top of book and rebuilt book was the same; what differs on the others, and that it differs as much between two of Tardis's clients, each venue's module says. Not seen live: Lighter at all (held to Tardis's client on sample frames), and Binance's REST (its books' snapshots and its hourly lane). [Adding a venue](market_tape/venues/README.md) is one module and one line.
+Every venue was recorded live on 2027-01-01, all but Lighter beside Tardis's own client, which read the same streams at the same time, and the two compared ([`market_tape/parity.py`](market_tape/parity.py)): on Bybit every trade, ticker, liquidation, top of book and rebuilt book was the same; what differs on the others, and that it differs as much between two of Tardis's clients, each venue's module says. Lighter refuses the region that ran from to Tardis's client, so its rows are held to that client on sample frames alone. Not seen live: Binance's REST (its books' snapshots and its hourly lane) and Bybit's hourly lane. [Adding a venue](market_tape/venues/README.md) is one module and one line.
 
 What a tape holds:
 
