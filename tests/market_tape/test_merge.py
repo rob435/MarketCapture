@@ -644,6 +644,27 @@ def ids(rows: list[Row]) -> list[Any]:
     return [row.get("trade_id") or (row["update_id"], row["sequence_gap"]) for row in rows]
 
 
+def test_a_ticker_back_at_what_it_said_before_is_no_copy() -> None:
+    """Lighter samples its ticker for each connection: one link alone may see a state, and the other
+    see the venue come back to it. What tells the two from one push down both links is the time between."""
+
+    merger = Merger(CHAIN_LINKED, lambda row: Topics(("ticker",), False, False, True))
+    for leg in (0, 1):
+        merger.opened(leg + 1, leg)
+        merger.taking(leg + 1, ("ticker",), START, START)
+    told = []
+    for ms, leg, sent, mark in (
+        (6_000, 0, 0, "1"), (6_003, 1, 3, "1"),  # one push, each link's stamp on it
+        (7_000, 0, 1_000, "2"),  # link 0's alone
+        (7_100, 0, 1_100, "3"), (7_101, 1, 1_098, "3"),
+        (7_900, 1, 1_900, "2"),  # back at it, and link 1's alone
+        (8_500, 1, 2_500, "4"), (8_501, 0, 2_499, "4"),
+    ):
+        row = at(Venue.ticker(START + sent * MS, 0, {"mark_price": mark}, "delta"), ms)
+        told += [row["values"]["mark_price"] for row in merger.take(leg + 1, [row], START + ms * MS)]
+    assert told == ["1", "2", "3", "2", "4"]
+
+
 def test_equal_liquidations_are_counted_not_merged() -> None:
     links = Links()
     links.open(0, 0, LIQUIDATIONS)

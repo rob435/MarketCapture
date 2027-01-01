@@ -175,6 +175,11 @@ def test_a_ticker_no_stamp_of_which_is_the_venues_is_compared_by_what_it_says(tm
     between = (T0, T0 + 100)
     assert compared([row(9, "8"), row(23, "7"), row(31, "9"), row(40, "10")], [row(1, "6"), *theirs[1:]], between=between).passed
     assert compared([row(2, "7"), row(23, "7"), row(31, "9")], theirs, between=between).why == "1 missing"
+    # A feed of ours that died part-way is no matter of ends.
+    minute = 60 * 1_000_000
+    hour = [row(at * minute, str(at)) for at in range(1, 41)]
+    died = compared(hour[:10], hour, between=(T0, T0 + 41 * minute))
+    assert (died.why, died.matched) == ("30 missing", 10)
 
 
 # ------------------------------------------------- Tardis's client, run live

@@ -1224,7 +1224,8 @@ def convert_hours(
     """Every symbol of the named hours as one block file each under
     `out_root/<day>/<HH>/<SYMBOL>/segment-000000.lmtb`, the hour's `_meta`
     files copied beside them, and one `segment_blocks` receipt per file in
-    `out_root/manifest.jsonl`. Returns the receipts written."""
+    `out_root/manifest.jsonl`. An hour that may still gain rows
+    (`Source.unfinished`) is left out, and named. Returns the receipts written."""
 
     from market_tape.load import META, HOUR_KEY_RE, iter_rows
     from market_tape.storage import Manifest
@@ -1239,6 +1240,11 @@ def convert_hours(
         if match is None:
             raise BlockError(f"an hour is YYYY-MM-DDTHH, got {hour!r}")
         day, hh = match.group(1), match.group(2)
+        why = source.unfinished(hour)
+        if why:
+            # A block file once written is left as it is, so a part of an hour would stay one.
+            logger.warning("%s is left for later: %s", hour, why)
+            continue
         members = source.hour_members(hour)
         by_symbol: dict[str, list[Any]] = {}
         for member in members:

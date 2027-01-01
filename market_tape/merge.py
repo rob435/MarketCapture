@@ -67,8 +67,8 @@ then written twice. A venue that cuts its book's changes differently for each
 connection (Lighter does, Hyperliquid now and then) has chains that meet only by chance:
 the tape follows one link, and when that one drops, the other's book is taken
 again, a round trip of changes. A ticker known by its content alone, that one link
-missed and that comes back word for word within the memory, is taken for the
-copy still owed.
+missed and that comes back word for word within `SEAM_NS` of the tape's last, is
+taken for the copy still owed.
 
 Measured on 2027-01-01, about a minute of two links each: Bybit, Binance and OKX
 send both the same messages (OKX 14,705 trades of 14,705). So do Bitget and
@@ -281,7 +281,7 @@ class Rows:
     __slots__ = (
         "merger", "what", "symbol", "names", "id_field", "content", "stamped", "unstamped", "facts", "anchored", "book", "sides", "seen", "older", "turn_at",
         "floor", "floor_next", "begun", "tail", "order", "tail_order", "tail_mono",
-        "anchor_hour", "awaited", "awaited_until", "answer", "waiting", "holding", "written", "like",
+        "anchor_hour", "awaited", "awaited_until", "answer", "waiting", "holding", "written", "like", "by_content", "said",
     )
 
     def __init__(self, merger: Merger, ident: tuple[Any, str], names: tuple[str, ...], kind: str, anchored: bool, by_content: bool) -> None:
@@ -289,7 +289,10 @@ class Rows:
         self.what, self.symbol = ident
         self.names = names
         self.id_field, self.content, (self.stamped, self.unstamped), self.facts = _KINDS[kind]
-        if by_content and kind == KIND_TICKER:
+        self.by_content = by_content and kind == KIND_TICKER
+        #: What the last row written says, where that is all a row is known by.
+        self.said: Any = None
+        if self.by_content:
             self.content = _ticker_content
         #: A subscribe brings the whole ticker, and one an hour is written.
         self.anchored = anchored and kind == KIND_TICKER
@@ -357,6 +360,9 @@ class Rows:
                 seen[key] = account
         leg = side.leg
         sign = leg.sign
+        if account is not None and self.by_content and account * sign < 0 and self._said_again(row, key):
+            del seen[key]
+            account = None
         if account is not None and account * sign < 0:
             # The other leg has brought it once more than this one.
             if account + sign:
@@ -382,11 +388,18 @@ class Rows:
         if self.order is not None:
             self.tail_order = row[self.order]
         self.tail_mono = mono
+        self.said = key
         seen[key] = sign if account is None else account + sign
         leg.first += 1
         if len(seen) > MEMORY_ROWS:
             self._turn(mono)
         return True
+
+    def _said_again(self, row: Row, key: Any) -> bool:
+        """Whether the venue is back at a state the tape has left, rather than this the copy
+        still owed of it: two links' stamps of one push are not `SEAM_NS` apart."""
+
+        return key != self.said and self.stamp(row) > self.tail + SEAM_NS
 
     def again(self, link: int, keys: Any) -> Side | None:
         """`link` brings a frame the other leg brought first, all of whose rows
@@ -432,6 +445,8 @@ class Rows:
         if self.order is not None:
             self.tail_order = row[self.order]
         self.tail_mono = row["local_receive_mono_ns"]
+        if self.by_content:
+            self.said = self.content(row)
         out.append(row)
 
     def _place(self, side: Side, row: Row, key: Any, mono: int, out: list[Row]) -> None:

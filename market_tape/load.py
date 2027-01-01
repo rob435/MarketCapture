@@ -27,6 +27,8 @@ met, so a host without it still reads and records JSON tape.
 A recorder root's segments are read whatever state they are in: compressed, closed and
 waiting for the compressor (`segment-*.jsonl`, minutes after an hour ends and until the
 next start after a stop), or being written (`.partial`), up to the last whole line.
+What a writer still holds in memory is in none of them, so a reader that makes something
+lasting of an hour asks `Source.unfinished` first; an hour in an archive is finished.
 
 Every source also gives an hour's raw journal (`market_tape.raw`) where it
 holds one: a recorder root under `_raw/<day>/<HH>/`, an archive directory or a
@@ -69,7 +71,7 @@ from market_tape.raw import DIRECTORY as RAW
 from market_tape.raw import SUFFIX as RAW_SUFFIX
 from market_tape.raw import parse_name as parse_raw_name
 from market_tape.schema import COVERAGE_RECORD, Row, SchemaError, SNAPSHOT_KINDS, parse_row
-from market_tape.storage import read_receipts
+from market_tape.storage import REPAIR_MARK, read_receipts
 
 __all__ = [
     "ArchiveDir",
@@ -475,6 +477,10 @@ class Source(Protocol):
     def hour_members(self, hour: str) -> list[Member]:
         """The compressed files of one hour, symbol members and `_meta` alike."""
 
+    def unfinished(self, hour: str) -> str:
+        """Why the hour may still gain or change rows, so that what is made of it now is
+        not what it will hold; "" for one that is done."""
+
     def hour_manifest(self, hour: str) -> dict[str, dict[str, Any]]:
         """The receipt of every file of that hour, keyed by the member path: row
         counts, receive spans and digests as the writer recorded them. Empty
@@ -617,7 +623,9 @@ class HostRoot:
             for symbol_dir in directory.iterdir():
                 if not symbol_dir.is_dir():
                     continue
-                names = {path.name for path in symbol_dir.iterdir() if path.is_file()}
+                # A name and what it is in one look: a segment is renamed as it is closed and compressed.
+                with os.scandir(symbol_dir) as entries:
+                    names = {entry.name for entry in entries if entry.is_file()}
                 for name in names:
                     relative, path = f"{symbol_dir.name}/{name}", symbol_dir / name
                     if name.endswith((".zst", BLOCK_SUFFIX)):
@@ -627,9 +635,18 @@ class HostRoot:
                         if f"{name.removesuffix('.partial')}.zst" not in names:
                             members.append(RawSegmentMember(_symbol_of(relative), relative, path))
             members.sort(key=lambda member: member.path)
-        if hour < _current_hour():
+        if hour < _current_hour() and not any(member.path.endswith(".partial") for member in members):
             self._members[hour] = members
         return list(members)
+
+    def unfinished(self, hour: str) -> str:
+        if hour >= _current_hour():
+            return "it is not over"
+        if (self._directory(hour) / META / REPAIR_MARK).exists():
+            return "it waits to be rebuilt"
+        if any(member.path.endswith(".partial") for member in self.hour_members(hour)):
+            return "a segment of it is being written"
+        return ""
 
     def hour_manifest(self, hour: str) -> dict[str, dict[str, Any]]:
         prefix = f"{str(self._directory(hour).relative_to(self.root))}/"
@@ -779,6 +796,9 @@ class ArchiveDir:
     def hours(self) -> list[str]:
         return sorted(self._archives())
 
+    def unfinished(self, hour: str) -> str:
+        return ""  # an hour is archived once it is done
+
     def hour_members(self, hour: str) -> list[Member]:
         archive = self._archives().get(hour)
         if archive is None:
@@ -871,6 +891,9 @@ class RcloneRemote:
 
         self._listing = None
         self._index.clear()
+
+    def unfinished(self, hour: str) -> str:
+        return ""  # an hour is archived once it is done
 
     def hour_members(self, hour: str) -> list[Member]:
         local = self._cached(hour)

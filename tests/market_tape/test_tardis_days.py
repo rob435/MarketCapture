@@ -399,6 +399,50 @@ def test_a_day_that_is_not_whole_has_no_receipt_and_says_why(tmp_path: Path) -> 
     assert not (base / "_receipts").exists() and not (base / "_plans").exists()
 
 
+@pytest.mark.parametrize("state", ["being written", "to be rebuilt"])
+def test_an_hour_that_may_still_gain_rows_makes_no_day_whole(tmp_path: Path, state: str) -> None:
+    """Its coverage record can be down while its segments are open: all 24 hours are
+    there, each with its record, and the rows of the last are not."""
+
+    root = _recorded_day(tmp_path / "bybit-linear")
+    out = tmp_path / "out"
+    base = out / "bybit"
+    hour = root / DAY / "23"
+    late = [_trade(23 * HOUR_NS / MS + at, "XUSDT", f"late{at}") for at in range(1, 101)]
+    _segment(root, "XUSDT", late, hour=23)
+    (whole,) = (hour / "XUSDT").iterdir()
+    mark = hour / "_meta" / "repair.pending"
+    if state == "being written":
+        whole.unlink()
+        open_segment = hour / "XUSDT" / "segment-000000.jsonl.partial"
+        open_segment.write_text(_lines(late[:40]))
+    else:
+        mark.write_text("{}")
+
+    def trades() -> int:
+        return len(_read(base / "trades" / DAY / "XUSDT.csv.gz"))
+
+    with pytest.raises(ExportError, match=f"23 of {DAY}'s 24 hours finished.*{DAY}T23"):
+        export_days(str(root), [DAY], out, types=["trades", "trades_lean"])
+    assert not (base / "trades").exists()
+    # A part asked for is given, and called one: not whole, no receipt, and cut again each time.
+    for _ in range(2):
+        entries = export_days(str(root), [DAY], out, allow_partial=True, types=["trades", "trades_lean"])
+        assert len(entries) == 2 and all(f"{DAY}T23" not in entry["hours"] for entry in entries)
+        assert entries[0]["unfinished_hours"] == [f"{DAY}T23"]
+        assert trades() == 1 + (40 if state == "being written" else 100)
+        said = json.loads((base / "_exports" / f"{DAY}.json").read_text())["types"]["trades_lean"]
+        assert said == {"whole": False, "why": "1 hours not finished"} and not (base / "_receipts").exists()
+    if state == "being written":
+        open_segment.unlink()
+        _segment(root, "XUSDT", late, hour=23)
+    else:
+        mark.unlink()
+    export_days(str(root), [DAY], out, types=["trades", "trades_lean"])
+    assert trades() == 101 and (base / "_receipts" / "trades" / f"{DAY}.tsv").exists()
+    assert export_days(str(root), [DAY], out, types=["trades", "trades_lean"]) == []
+
+
 def test_an_hour_that_came_late_has_its_days_symbols_cut_again(tmp_path: Path) -> None:
     root = _segment(tmp_path / "bybit-linear", "XUSDT", [_trade(1, "XUSDT", "t1")])
     out = tmp_path / "out"

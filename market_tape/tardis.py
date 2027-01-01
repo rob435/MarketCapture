@@ -61,7 +61,9 @@ gzip, as Tardis serves one. Each file is written as `.part`, renamed when whole,
 after; the gzip stream carries no clock, so the same tape exports to the same bytes.
 
 **What is whole, and who wrote it.** A day is exported only when the source holds all 24 of its
-hours, unless `allow_partial`. The recorder's coverage records say who was recorded for what and
+hours finished, unless `allow_partial`: an hour is not while it lasts, while one of its segments is
+open, or while it waits to be rebuilt from the journal (`market_tape/load.py`). A part that holds
+such an hour names it (`unfinished_hours`), leaves it out of `hours`, and is cut again by every run. The recorder's coverage records say who was recorded for what and
 when it was not (`market_tape/coverage.py`): the first is the day's plan, the second the `holes`
 of each symbol's line. A type's day is whole when all 24 hours are there, each with a coverage
 record, and every symbol of the plan is exported; only then is its receipt written, and only over
@@ -1497,14 +1499,24 @@ class _Days:
         self.pool: ProcessPoolExecutor | None = None
 
     def hours(self, day: str) -> tuple[str, ...]:
-        """The day's hours the source holds; refused where some are missing, unless a part was asked for."""
+        """The day's hours the source holds; refused where some are missing or not finished, unless a part was asked for."""
 
         hours = tuple(hour for hour in _hours_of(day) if hour in self.held)
-        if len(hours) < 24 and not self.allow_partial:
+        if self.allow_partial:
+            return hours
+        unfinished = self.unfinished(hours)
+        if len(hours) - len(unfinished) < 24:
+            why = "".join(f"; {hour}: {reason}" for hour, reason in unfinished.items())
             raise ExportError(
-                f"{self.spec} holds {len(hours)} of {day}'s 24 hours; a part of a day is exported only when asked (--allow-partial)"
+                f"{self.spec} holds {len(hours) - len(unfinished)} of {day}'s 24 hours finished{why}; "
+                "a part of a day is exported only when asked (--allow-partial)"
             )
         return hours
+
+    def unfinished(self, hours: Iterable[str]) -> dict[str, str]:
+        """Those of `hours` that may still gain rows, and why (`market_tape.load`, `Source.unfinished`)."""
+
+        return {hour: why for hour in hours if (why := self.source.unfinished(hour))}
 
     def run(self, days: Iterable[str]) -> list[dict[str, Any]]:
         plan = [(day, self.hours(day)) for day in days]
@@ -1515,6 +1527,10 @@ class _Days:
                 self.pool.shutdown(cancel_futures=True)
 
     def day(self, day: str, hours: tuple[str, ...]) -> list[dict[str, Any]]:
+        # Asked before anything of the hours is read. Their rows are written and not
+        # accounted for: what is cut of them now is cut again, until they are finished.
+        unfinished = self.unfinished(hours)
+        finished = tuple(hour for hour in hours if hour not in unfinished)
         tape = sorted({member.symbol for hour in hours for member in self.source.hour_members(hour) if member.symbol != META})
         entries = _exports(self.root)
         types = self._claim(day, entries)
@@ -1531,7 +1547,7 @@ class _Days:
         tasks = []
         for symbol in symbols:
             was_hours, was_types = done.get((day, symbol), ((), set()))
-            missing = tuple(name for name in types if was_hours != hours or name not in was_types)
+            missing = tuple(name for name in types if unfinished or was_hours != finished or name not in was_types)
             if missing:
                 tasks.append((symbol, missing))
         instruments = _instruments(self.source, self.of, hours) if tasks else {}
@@ -1561,12 +1577,14 @@ class _Days:
                 for name in entry["types"]
                 if (entry["symbol"], feeds[name]) in recorded.holes
             }
-            entry |= {"holes": holes, "unrecorded_hours": list(recorded.unrecorded)}
+            entry |= {"hours": list(finished), "holes": holes, "unrecorded_hours": list(recorded.unrecorded)}
+            if unfinished:
+                entry["unfinished_hours"] = list(unfinished)
             self._record(entry)
             written.append(entry)
         if self.grouped:
-            written += self._group(day, hours, types, instruments, rewrite=bool(tasks))
-        self._confirm(day, hours, types, recorded, granted, tape, instruments)
+            written += self._group(day, finished, types, instruments, rewrite=bool(tasks))
+        self._confirm(day, finished, types, recorded, granted, tape, instruments, unfinished=len(unfinished))
         return written
 
     def _each(self, arguments: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -1659,6 +1677,8 @@ class _Days:
         granted: Mapping[str, frozenset[str]],
         tape: Sequence[str],
         instruments: Mapping[str, Mapping[str, Any]],
+        *,
+        unfinished: int,
     ) -> None:
         """The day's plan and, for each type of it that is whole, its receipt."""
 
@@ -1679,8 +1699,10 @@ class _Days:
                 for symbol in granted[name].union(tape)
                 if done.get((day, symbol), ((), set()))[0] != hours or name not in done[(day, symbol)][1]
             )
-            if len(hours) < 24:
-                why = f"{24 - len(hours)} hours missing"
+            if len(hours) + unfinished < 24:
+                why = f"{24 - len(hours) - unfinished} hours missing"
+            elif unfinished:
+                why = f"{unfinished} hours not finished"
             elif recorded.unrecorded:
                 why = f"{len(recorded.unrecorded)} hours without a coverage record"
             elif absent:

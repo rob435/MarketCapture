@@ -10,7 +10,7 @@ have replaced.
 | `trades` | by trade id, then side, price, amount and `timestamp`; a trade without an id by those four, counted. An id of ours Tardis lacks is a trade it lost: counted, never held against us |
 | `liquidations` | by `timestamp`, side, price and amount, counted: two equal ones are two |
 | `derivative_ticker`, `book_ticker`, `quotes` | the values each venue `timestamp` ended on. A stamp one side lacks is counted apart from a stamp whose values differ |
-| `derivative_ticker` of a venue that stamps none, or each connection's for itself (`VenueSpec.ticker_by_content`) | the values of each row, counted. In a stretch cut from a live run, what either side has before the first row both have, and after the last, is the cut's |
+| `derivative_ticker` of a venue that stamps none, or each connection's for itself (`VenueSpec.ticker_by_content`) | the values of each row, counted. In a stretch cut from a live run, what either side has before the first row both have, and after the last, is the cut's, if it lies within `CLIENT_MARGIN_SECONDS` of the end |
 | `incremental_book_L2` | both books rebuilt, snapshot rows of one receipt replacing the book, and their best `levels` a side read every `grid_seconds` of venue time. The messages may differ (another snapshot instant); the book they build may not. Two update speeds do read differently at an instant between two updates |
 
 Numbers are compared as decimals: `1.0500` is `1.05`, and a digit lost is a
@@ -303,9 +303,13 @@ def _by_content(result: FileParity, ours: Path, theirs: Path, between: Between |
     mine, their = read(ours), read(theirs)
     result.ours, result.theirs = len(mine), len(their)
     if between is not None:
+        edge = int(CLIENT_MARGIN_SECONDS * 1e6)
+        inner = between[0] + edge, between[1] - edge
         for rows, others in ((mine, {value for _, value in their}), (their, {value for _, value in mine})):
-            shared = [at for at, (_, value) in enumerate(rows) if value in others]
-            rows[:] = rows[shared[0] : shared[-1] + 1] if shared else rows
+            shared = [at for at, (_, value) in enumerate(rows) if value in others] or [0]
+            rows[:] = [
+                row for at, row in enumerate(rows) if shared[0] <= at <= shared[-1] or inner[0] <= row[0] < inner[1]
+            ]
     held = Counter(value for _, value in mine)
     for stamp, value in their:
         if held[value] > 0:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -232,6 +233,39 @@ def test_a_finished_hour_is_listed_once_and_the_current_hour_every_time(
     assert len(fresh.hour_members("2026-09-01T07")) == 2
     _write_segment(root, "2026-09-01/07/AAAUSDT/segment-000002.jsonl.zst", [_bybit_trade("AAAUSDT", 300, 3.0)])
     assert len(fresh.hour_members("2026-09-01T07")) == 3, "the hour being written is listed afresh"
+
+
+def test_a_source_says_which_hours_may_still_gain_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "bybit-linear"
+    for hour in ("07", "08", "09", "10"):
+        _write_segment(root, f"2026-09-01/{hour}/AAAUSDT/segment-000000.jsonl.zst", [_bybit_trade("AAAUSDT", 100, 1.0)])
+    still_open = root / "2026-09-01/08/AAAUSDT/segment-000001.jsonl.partial"
+    still_open.write_bytes(b"")
+    (root / "2026-09-01/09/_meta").mkdir()
+    (root / "2026-09-01/09/_meta/repair.pending").write_text("{}")
+    monkeypatch.setattr(load, "_current_hour", lambda: "2026-09-01T10")
+    source = HostRoot(root)
+    why = [source.unfinished(f"2026-09-01T{hour}") for hour in ("07", "08", "09", "10")]
+    assert why == ["", "a segment of it is being written", "it waits to be rebuilt", "it is not over"]
+    still_open.rename(still_open.with_suffix(""))
+    assert source.unfinished("2026-09-01T08") == "", "closed: its rows are all there, compressed or not"
+
+
+def test_a_segment_renamed_while_its_hour_is_listed_is_not_lost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "bybit-linear"
+    _write_segment(root, "2026-09-01/07/AAAUSDT/segment-000000.jsonl.zst", [_bybit_trade("AAAUSDT", 100, 1.0)])
+    closing = root / "2026-09-01/07/AAAUSDT/segment-000001.jsonl.partial"
+    closing.write_bytes(json.dumps(_bybit_trade("AAAUSDT", 200, 2.0)).encode() + b"\n")
+    listed = os.scandir
+
+    def scandir(path):  # the names are read, and then the writer closes the segment
+        entries = list(listed(path))
+        if closing.exists() and Path(path).name == "AAAUSDT":
+            closing.rename(closing.with_suffix(""))
+        return contextlib.nullcontext(entries)
+
+    monkeypatch.setattr(load.os, "scandir", scandir)
+    assert [row.local_receive_ts_ns for row in iter_rows(HostRoot(root), ["2026-09-01T07"])] == [100, 200]
 
 
 @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")

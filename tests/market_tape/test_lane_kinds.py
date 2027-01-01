@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from market_tape import load
 from market_tape.blocks import BlockReader, BlockWriter, convert_hours
 from market_tape.coverage import CoverageFold, build_ledger
 from market_tape.load import HostRoot, iter_rows
@@ -130,7 +131,8 @@ def test_a_lane_row_with_a_field_the_format_cannot_hold_is_refused(tmp_path: Pat
         writer.append(row)
 
 
-def test_the_loader_reads_the_lane_kinds_the_same_from_json_and_from_blocks(tmp_path: Path) -> None:
+def test_the_loader_reads_the_lane_kinds_the_same_from_json_and_from_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(load, "_current_hour", lambda: "2027-02-01T00")  # the hour below is over
     root = tmp_path / "binance-usdm"
     rows = _lane_rows()
     _segment(root, "BTCUSDT", rows)

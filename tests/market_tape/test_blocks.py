@@ -550,3 +550,25 @@ def test_a_version_2_file_reads_as_it_was_written(tmp_path: Path, monkeypatch: p
     assert path.read_bytes()[8:10] == (2).to_bytes(2, "little")
     with BlockReader(path) as reader:
         assert [row for _, row in reader.rows()] == rows
+
+
+def test_an_hour_that_may_still_gain_rows_is_left_for_later(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """A block file is never written again, so a part of an hour would be all of it for good."""
+
+    root = tmp_path / "bybit-linear"
+    segment = root / "2026-09-01" / "07" / "XUSDT" / "segment-000000.jsonl.partial"
+    segment.parent.mkdir(parents=True)
+    rows = [
+        trade_row(venue="bybit", symbol="XUSDT", local_receive_ts_ns=T + at, exchange_ts_ns=T, trade_id=str(at), price="1", qty="1", side="Buy")
+        for at in range(100)
+    ]
+    segment.write_text("".join(json.dumps(row) + "\n" for row in rows[:40]))
+    (root / "status.json").write_text('{"venue": "bybit"}')
+    out = tmp_path / "blocks"
+    assert blocks.convert_hours(HostRoot(root), ["2026-09-01T07"], out) == []
+    assert "2026-09-01T07 is left for later: a segment of it is being written" in caplog.text
+    assert not list(out.rglob("*.lmtb"))
+    segment.unlink()
+    segment.with_suffix("").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (receipt,) = blocks.convert_hours(HostRoot(root), ["2026-09-01T07"], out)
+    assert receipt["records"] == 100
