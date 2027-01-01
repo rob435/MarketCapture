@@ -6,8 +6,9 @@ of the tiers' feeds as venue topics, each claimed once (`plan_topics`); it
 keeps every tier's shards carrying exactly its plan (`_reconcile_tier`); the
 writer turns every queued frame into rows on `storage.SegmentWriter`; the
 resyncer re-subscribes gapped book topics; the maintainer writes
-`status.json`, re-resolves the universes, steps the budget and re-anchors
-each hour; the meta writer takes the venue tables and the hourly coverage
+`status.json`, re-resolves the universes, steps the budget, re-anchors
+each hour and tells systemd's watchdog the recorder lives
+(`market_tape/recorder/notify.py`); the meta writer takes the venue tables and the hourly coverage
 records; the pruner runs retention.
 
 A run holds `<root>/.recorder.lock` from before the compressor starts until
@@ -42,6 +43,7 @@ the other drops.
 from __future__ import annotations
 
 import ctypes
+import faulthandler
 import functools
 import json
 import logging
@@ -80,6 +82,7 @@ from market_tape.recorder.journal import RecorderJournal, adopt_killed
 from market_tape.recorder.links import Links, twin_adapter
 from market_tape.recorder.live import LiveState, Sample, SymbolLive
 from market_tape.recorder.meter import ByteMeter
+from market_tape.recorder.notify import notify
 from market_tape.recorder.queue import CHAIN_RESET, LANES, LINK_EVENT, FrameQueue, Overrun, Place, QueueItem
 from market_tape.recorder.repair import Repairs
 from market_tape.recorder.shard import LIVE_MESSAGE_SPACING_SECONDS, Pacer, Shard, shard_topics
@@ -313,6 +316,9 @@ class Recorder:
         self.malformed_logged_at = float("-inf")
         self.last_receive_ns = 0
         self.last_written_receive_ns = 0
+        #: The writer's passes over the queue, empty or not; and what `_moving` last saw.
+        self.writer_passes = 0
+        self.seen_moving = ((0, 0), 0)
         self.disk_blocked = False
         self.snapshot_failures = 0
         self.clock = ClockWindow()
@@ -356,6 +362,7 @@ class Recorder:
         self._reconcile_shards()
         self._start_lanes()
         self.meta.start()
+        notify("READY=1")
         self.maintainer.start()
         self.pruner.start()
         self.resyncer.start()
@@ -365,6 +372,7 @@ class Recorder:
                 pass
         finally:
             self.stop.set()
+            notify("STOPPING=1")
             self.prune_now.set()
             self.resync_now.set()
             self.lane_stop.set()
@@ -881,6 +889,7 @@ class Recorder:
     def _write_loop(self) -> None:
         next_roll_ns = time.monotonic_ns() + 10_000_000_000
         while True:
+            self.writer_passes += 1
             now_ns = time.monotonic_ns()
             if now_ns >= next_roll_ns:
                 self._roll_idle()
@@ -1337,7 +1346,22 @@ class Recorder:
                 self._maintenance()
             except Exception:  # the next tick is what reopens the gate
                 logging.exception("capture maintenance tick failed")
+            if self._moving() and not self.stop.is_set():
+                notify("WATCHDOG=1")
             self.stop.wait(self.config.storage.status_interval_seconds)
+
+    def _moving(self) -> bool:
+        """Whether the writer and the reader have each moved since the last call.
+
+        The writer passes over the queue whether or not there is anything in
+        it, and within a pass its rows count. The reader tells of its journal
+        every `reader.JOURNAL_STATUS_SECONDS`, whatever the venue sends; with
+        no journal a silent venue and a stuck reader look alike, and its
+        process being there is all that is asked."""
+
+        before, self.seen_moving = self.seen_moving, ((self.writer_passes, self.written_rows), self.reader.chunks)
+        wrote, read = (now != then for now, then in zip(self.seen_moving, before))
+        return self.worker.is_alive() and wrote and self.reader.running() and (read or self.journal is None)
 
     def _maintenance(self) -> None:
         blocked = not self.retention.writable()
@@ -1647,5 +1671,7 @@ class Recorder:
 
 def run(config: CaptureConfig, *, root: Path | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    # The watchdog ends a hung recorder with SIGABRT: where each thread stood goes to the log first.
+    faulthandler.enable()
     Recorder(config, root=root).run()
     return 0

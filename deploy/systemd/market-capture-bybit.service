@@ -7,7 +7,19 @@ After=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# The recorder says when it is up and, every `status_interval_seconds`, that its
+# writer and reader still move (market_tape/recorder/notify.py).
+Type=notify
+NotifyAccess=main
+# A silence this long is a hang: SIGABRT, each thread's stack in the journal, and
+# `Restart`. The longest honest one is the writer's at the turn of an hour, an fsync
+# a name: a second each over ~600 names is still inside it. A rebuild, compression
+# and a venue that is down keep neither writer nor reader still, and a drain on stop
+# is TimeoutStopSec's. The raw journal covers what a hung writer misses meanwhile.
+WatchdogSec=900
+# The venue's tables are asked for before the recorder says it is up: 20 s an
+# address a call of a venue that answers nothing, which 90 s would make a restart loop.
+TimeoutStartSec=1800
 User=market-capture
 Group=market-capture
 WorkingDirectory=/opt/market-capture
