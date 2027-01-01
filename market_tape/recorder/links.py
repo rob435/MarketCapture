@@ -99,7 +99,7 @@ class Links:
             tuple(names),
             bool(adapter.anchored_topics(names)),
             callable(based) and bool(based(names)),
-            venue_spec(adapter.name).ticker_stamped_by_connection,
+            venue_spec(adapter.name).ticker_by_content,
         )
 
     def _guarded(self, step: Callable[..., list[Row]], *arguments: Any) -> list[Row]:

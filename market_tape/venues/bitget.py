@@ -23,8 +23,8 @@ quote coin on every name** (the venue's docs): divide by its price for a size.
   its numbers, and nothing then proves the change follows the book held: it is
   a gap, and the re-subscribe brings a snapshot. Tardis applies such a change.
 - **Ticker.** Stamped with the push's `ts`, which each connection puts on for
-  itself: two links' stamps of one ticker were 1 to 3 ms apart in a third of them.
-  `fundingRate` is taken only beside
+  itself: two links' stamps of one ticker were 1 to 3 ms apart in a third of them
+  (2027-01-01). `fundingRate` is taken only beside
   a `nextFundingTime`, as Tardis takes it: a delivery contract states neither.
 - **Liquidations.** `side` is the position's (`buy`, a long). Since 2026-06-23
   a push holds only the largest long and the largest short of each symbol in
@@ -35,7 +35,10 @@ Limits: 1000 topics a connection, 240 subscribe requests an hour a connection,
 one that sends no `ping` for two minutes.
 
 From Bitget's published docs, its live REST answers of 2026-12-26 and Tardis's
-mapper; never run against the live websocket.
+mapper; run live on 2027-01-01 beside Tardis's own client
+(`market_tape/parity.py`): prints, books, tickers and liquidations the same.
+The venue thins `books1` for each connection apart: 2 % of its stamps differ,
+as between two of Tardis's clients.
 """
 
 from __future__ import annotations
@@ -380,7 +383,7 @@ SPEC = VenueSpec(
     tardis_exchange="bitget-futures",
     tardis_book_depth=1000,
     tardis_instruments=tardis_instruments,
-    ticker_stamped_by_connection=True,
+    ticker_by_content=True,
     #: Three listed names are written in Chinese (`龙虾USDT`, 2026-12-26).
     symbol_pattern=r"[A-Z0-9\u4e00-\u9fff]+(_CM)?",
 )

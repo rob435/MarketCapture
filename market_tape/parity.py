@@ -10,6 +10,7 @@ have replaced.
 | `trades` | by trade id, then side, price, amount and `timestamp`; a trade without an id by those four, counted. An id of ours Tardis lacks is a trade it lost: counted, never held against us |
 | `liquidations` | by `timestamp`, side, price and amount, counted: two equal ones are two |
 | `derivative_ticker`, `book_ticker`, `quotes` | the values each venue `timestamp` ended on. A stamp one side lacks is counted apart from a stamp whose values differ |
+| `derivative_ticker` of a venue that stamps none, or each connection's for itself (`VenueSpec.ticker_by_content`) | the values of each row, counted. In a stretch cut from a live run, what either side has before the first row both have, and after the last, is the cut's |
 | `incremental_book_L2` | both books rebuilt, snapshot rows of one receipt replacing the book, and their best `levels` a side read every `grid_seconds` of venue time. The messages may differ (another snapshot instant); the book they build may not. Two update speeds do read differently at an instant between two updates |
 
 Numbers are compared as decimals: `1.0500` is `1.05`, and a digit lost is a
@@ -63,6 +64,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import IO, Any
 
+from market_tape.registry import spec_of_exchange
 from market_tape.tardis import COLUMNS, day_range
 
 __all__ = ["FileParity", "ParityError", "TYPES", "client_files", "compare", "compare_file"]
@@ -292,6 +294,29 @@ def _stamped(result: FileParity, ours: Path, theirs: Path, between: Between | No
     result.lag_ms = (_median(my_lags), _median(their_lags))
 
 
+def _by_content(result: FileParity, ours: Path, theirs: Path, between: Between | None) -> None:
+    """Rows whose stamps are not the venue's, by what they say."""
+
+    def read(path: Path) -> list[tuple[int, tuple[str, ...]]]:
+        return [(int(cells[2]), tuple(map(number, cells[4:]))) for cells in _rows(path, result.type, between)]
+
+    mine, their = read(ours), read(theirs)
+    result.ours, result.theirs = len(mine), len(their)
+    if between is not None:
+        for rows, others in ((mine, {value for _, value in their}), (their, {value for _, value in mine})):
+            shared = [at for at, (_, value) in enumerate(rows) if value in others]
+            rows[:] = rows[shared[0] : shared[-1] + 1] if shared else rows
+    held = Counter(value for _, value in mine)
+    for stamp, value in their:
+        if held[value] > 0:
+            held[value] -= 1
+            result.matched += 1
+        else:
+            result.miss(stamp)
+            result.example(f"missing at {stamp}: {','.join(value)}")
+    result.extra = result.doubtful = sum(held.values())
+
+
 class _BookFile:
     """A day's L2 file as the book it had built by a venue instant."""
 
@@ -346,7 +371,7 @@ class _BookFile:
 
 def _book(result: FileParity, ours: Path, theirs: Path, levels: int, grid_us: int, between: Between | None) -> None:
     mine, their = _BookFile(ours), _BookFile(theirs)
-    if mine.first_us is not None and their.first_us is not None:
+    if their.first_us is not None:
         # From Tardis's first row until both files end: what only one side reached is missing or extra.
         instant = max(their.first_us, between[0] if between else 0) // grid_us * grid_us + grid_us
         while not (mine.ended and their.ended) and (between is None or instant < between[1]):
@@ -411,6 +436,8 @@ def compare_file(
         _liquidations(result, left, right, between)
     elif data_type == "incremental_book_L2":
         _book(result, left, right, levels, int(grid_seconds * 1e6), between)
+    elif data_type == "derivative_ticker" and (spec := spec_of_exchange(exchange)) is not None and spec.ticker_by_content:
+        _by_content(result, left, right, between)
     elif data_type in STAMPED:
         _stamped(result, left, right, between)
     else:

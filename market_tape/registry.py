@@ -62,15 +62,22 @@ class VenueSpec:
     #: Its `id` is how Tardis spells the symbol in a file name and a `symbol`
     #: column; a venue without this hook is spelled as its tape symbols are.
     tardis_instruments: Callable[[Iterable[Mapping[str, Any]]], dict[str, dict[str, Any]]] | None = None
-    #: Each connection puts a stamp of its own on a ticker, so one that two
-    #: connections bring is known by what it says (`market_tape/merge.py`).
-    ticker_stamped_by_connection: bool = False
+    #: No stamp tells two connections' copies of a ticker from two tickers: the venue puts
+    #: none on it, or each connection its own. It is known by what it says
+    #: (`market_tape/merge.py`, `market_tape/parity.py`).
+    ticker_by_content: bool = False
     #: What a tape symbol of this venue looks like, upper case, whole match.
     symbol_pattern: str = r"[A-Z0-9]+"
 
     def __post_init__(self) -> None:
         if self.book_chain not in BOOK_CHAINS:
             raise ValueError(f"{self.name}: book_chain {self.book_chain!r} is none of {BOOK_CHAINS}")
+
+
+def spec_of_exchange(exchange: str) -> VenueSpec | None:
+    """The venue Tardis calls `exchange`, if the tape knows it."""
+
+    return next((spec for spec in map(venue_spec, VENUES) if spec.tardis_exchange == exchange), None)
 
 
 @cache

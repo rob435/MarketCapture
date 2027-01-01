@@ -24,7 +24,8 @@ storage box through `rclone:` (`market_tape.load.open_source`).
 | `raw_lost` (`--rows`) | the raw journal states frames it could not keep: a loss it accounts for |
 
 The hour's raw journal (`market_tape.raw`) is audited with it wherever the
-source holds one, its files as `_raw/<file>`; `--symbols` leaves it out.
+source holds one, its files as `_raw/<file>`; `--symbols` leaves it out. A
+segment its recorder has yet to compress has no receipt, and is not audited.
 
 Without `--rows` only the stored bytes are hashed, at disk speed; `--rows`
 also decompresses every JSON segment and walks its lines, and every raw journal
@@ -209,7 +210,7 @@ def audit_hour(source: Source, hour: str, *, rows: bool = False, symbols: Iterab
     members = [
         member
         for member in source.hour_members(hour)
-        if wanted is None or member.symbol == META or member.symbol in wanted
+        if member.path.endswith((".zst", BLOCK_SUFFIX)) and (wanted is None or member.symbol == META or member.symbol in wanted)
     ]
     receipts = {
         path: receipt

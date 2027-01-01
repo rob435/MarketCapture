@@ -234,6 +234,37 @@ def test_a_finished_hour_is_listed_once_and_the_current_hour_every_time(
     assert len(fresh.hour_members("2026-09-01T07")) == 3, "the hour being written is listed afresh"
 
 
+def test_segments_not_compressed_yet_are_read_as_they_stand(tmp_path: Path) -> None:
+    """A stopped recorder leaves its last hour raw until the next start, and a running one
+    compresses an hour for minutes after it: neither may read as an hour without rows."""
+
+    root = tmp_path / "bybit-linear"
+    hour = root / "2026-09-01/07/AAAUSDT"
+    _write_segment(root, "2026-09-01/07/AAAUSDT/segment-000000.jsonl.zst", [_bybit_trade("AAAUSDT", 100, 1.0)])
+    _write_segment(root, "2026-09-01/07/AAAUSDT/segment-000001.jsonl.zst", [_bybit_trade("AAAUSDT", 200, 2.0)])
+    lines = [json.dumps(_bybit_trade("AAAUSDT", at, 3.0)).encode() for at in (200, 300, 400, 500)]
+    # Compressed already, the raw one about to go; closed; and being written, its last line half there.
+    (hour / "segment-000001.jsonl").write_bytes(lines[0] + b"\n")
+    (hour / "segment-000002.jsonl").write_bytes(lines[1] + b"\n")
+    (hour / "segment-000003.jsonl.partial").write_bytes(lines[2] + b"\n" + lines[3][:-9])
+    source = HostRoot(root)
+    members = source.hour_members("2026-09-01T07")
+    assert [member.path.partition("/")[2] for member in members] == [
+        "segment-000000.jsonl.zst", "segment-000001.jsonl.zst", "segment-000002.jsonl", "segment-000003.jsonl.partial",
+    ]
+    assert [row.local_receive_ts_ns for row in iter_rows(source, ["2026-09-01T07"])] == [100, 200, 300, 400]
+    assert source.skipped_rows == 0
+    with load.member_stream(members[3]) as stream:
+        assert stream.read() == lines[2] + b"\n"
+
+    # Compressed between the listing and the read: the same rows under the name they have now.
+    _write_segment(root, "2026-09-01/07/AAAUSDT/segment-000002.jsonl.zst", [_bybit_trade("AAAUSDT", 300, 3.0)])
+    (hour / "segment-000003.jsonl.partial").rename(hour / "segment-000003.jsonl")
+    assert [row.local_receive_ts_ns for row in iter_rows(source, ["2026-09-01T07"])] == [100, 200, 300, 400]
+    with load.member_stream(members[2]) as stream:
+        assert json.loads(stream.read())["local_receive_ts_ns"] == 300
+
+
 def test_a_strict_read_refuses_the_first_bad_line_and_a_lax_one_says_what_it_skipped(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

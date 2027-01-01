@@ -144,6 +144,39 @@ def test_the_command_exits_by_the_verdict(tmp_path: Path, capsys: pytest.Capture
     assert refused.value.code == 2
 
 
+def test_a_book_of_ours_with_no_row_in_it_is_missing_all_of_tardiss(tmp_path: Path) -> None:
+    def level(at: int, bid: str) -> str:
+        return f"{T0 + at * 1_000_000},{T0 + at * 1_000_000},true,bid,1.5,{bid}"
+
+    result = one(tmp_path, "incremental_book_L2", [], [level(1, "3"), level(25, "4")])
+    assert not result.passed and (result.matched, result.missing, result.theirs) == (0, 3, 2)
+    assert one(tmp_path, "incremental_book_L2", [], []).why == "both empty"
+
+
+def test_a_ticker_no_stamp_of_which_is_the_venues_is_compared_by_what_it_says(tmp_path: Path) -> None:
+    """Bitget's connections each stamp it, and Hyperliquid's has none but the receiver's."""
+
+    def row(at: int, last: str) -> str:
+        return f"{T0 + at},{T0 + at},{T0},0.0001,,5,{last},1,1"
+
+    def compared(ours: list[str], theirs: list[str], **options: Any) -> Any:
+        for side, rows in (("ours", ours), ("theirs", theirs)):
+            path = tmp_path / side / "bitget-futures" / "derivative_ticker" / DAY / "BTCUSDT.csv.gz"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            head = ",".join(COLUMNS["derivative_ticker"])
+            path.write_bytes(gzip.compress("".join([head + "\n", *(f"bitget-futures,BTCUSDT,{line}\n" for line in rows)]).encode()))
+        return compare_file(tmp_path / "ours", tmp_path / "theirs", "bitget-futures", "derivative_ticker", DAY, "BTCUSDT", **options)
+
+    theirs = [row(1, "7"), row(10, "8"), row(20, "7"), row(30, "9")]
+    assert compared([row(2, "7"), row(9, "8.0"), row(23, "7"), row(30, "9")], theirs).passed
+    short = compared([row(2, "7"), row(9, "8"), row(30, "9")], theirs)
+    assert (short.why, short.matched, short.extra) == ("1 missing", 3, 0)
+    # A stretch of a live run: the rows at its ends may be on one side alone; one inside may not.
+    between = (T0, T0 + 100)
+    assert compared([row(9, "8"), row(23, "7"), row(31, "9"), row(40, "10")], [row(1, "6"), *theirs[1:]], between=between).passed
+    assert compared([row(2, "7"), row(23, "7"), row(31, "9")], theirs, between=between).why == "1 missing"
+
+
 # ------------------------------------------------- Tardis's client, run live
 
 

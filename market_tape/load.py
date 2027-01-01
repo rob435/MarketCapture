@@ -24,6 +24,10 @@ same filters apply line by line and the read stops at the window's end.
 `market_tape.blocks` needs numpy and is imported only when a block file is
 met, so a host without it still reads and records JSON tape.
 
+A recorder root's segments are read whatever state they are in: compressed, closed and
+waiting for the compressor (`segment-*.jsonl`, minutes after an hour ends and until the
+next start after a stop), or being written (`.partial`), up to the last whole line.
+
 Every source also gives an hour's raw journal (`market_tape.raw`) where it
 holds one: a recorder root under `_raw/<day>/<HH>/`, an archive directory or a
 remote in `<day>T<HH>Z.raw.tar` beside the hour's tar. Its files are no member
@@ -93,6 +97,8 @@ ARCHIVE_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2})Z\.tar$")
 #: An hour's raw journal, packed beside the hour's archive (`market_tape.pack`).
 RAW_ARCHIVE_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2})Z\.raw\.tar$")
 YEAR_RE = re.compile(r"^\d{4}$")
+#: A JSON segment's, before the state of it: `.partial` being written, `.zst` compressed.
+SEGMENT_SUFFIX = ".jsonl"
 #: A block file's suffix; `market_tape.blocks` owns the format and takes the name from here.
 BLOCK_SUFFIX = ".lmtb"
 
@@ -244,7 +250,7 @@ def _feed(process: subprocess.Popen[bytes], source: IO[bytes], failure: list[Bas
 
 
 class Member(Protocol):
-    """One compressed file inside an hour."""
+    """One file inside an hour."""
 
     @property
     def symbol(self) -> str:
@@ -272,6 +278,71 @@ class FileMember:
 
     def binary(self) -> IO[bytes]:
         return self.file_path.open("rb")
+
+
+class _WholeLines(io.RawIOBase):
+    """A file up to the last line end it has as it is opened: what a writer adds after is not read."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__()
+        self._file = path.open("rb", buffering=0)
+        self._end = self._last_line_end()
+        self._file.seek(0)
+
+    def _last_line_end(self) -> int:
+        end = self._file.seek(0, io.SEEK_END)
+        while end > 0:
+            start = max(0, end - 65536)
+            self._file.seek(start)
+            found = self._file.read(end - start).rfind(b"\n")
+            if found >= 0:
+                return start + found + 1
+            end = start
+        return 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_END:
+            return self._file.seek(self._end + offset)
+        return self._file.seek(offset, whence)
+
+    def readinto(self, buffer: Any) -> int:
+        left = max(0, self._end - self._file.tell())
+        return self._file.readinto(memoryview(buffer)[:left]) if left else 0
+
+    def close(self) -> None:
+        self._file.close()
+        super().close()
+
+
+@dataclass(frozen=True)
+class RawSegmentMember(FileMember):
+    """A segment its recorder has not compressed yet: closed or compressed
+    since it was listed, it is read under the name it has now."""
+
+    def _stored(self) -> IO[bytes]:
+        stem = self.file_path.name.partition(SEGMENT_SUFFIX)[0]
+        for state in (".partial", "", ".zst"):
+            path = self.file_path.with_name(f"{stem}{SEGMENT_SUFFIX}{state}")
+            with contextlib.suppress(FileNotFoundError):
+                return path.open("rb") if state == ".zst" else io.BufferedReader(_WholeLines(path), 1 << 20)
+        raise FileNotFoundError(str(self.file_path))
+
+    def open(self) -> Generator[bytes, None, None]:
+        with contextlib.closing(self._stored()) as stored:
+            name = str(getattr(stored, "name", ""))
+            if not name.endswith(".zst"):
+                yield from stored
+                return
+        yield from _zstd_lines(["zstd", "-dcq", "--", name], label=name)
+
+    def binary(self) -> IO[bytes]:
+        return self._stored()
 
 
 @dataclass(frozen=True)
@@ -544,10 +615,15 @@ class HostRoot:
             for symbol_dir in directory.iterdir():
                 if not symbol_dir.is_dir():
                     continue
-                for path in symbol_dir.iterdir():
-                    if path.is_file() and (path.name.endswith(".zst") or path.name.endswith(BLOCK_SUFFIX)):
-                        relative = f"{symbol_dir.name}/{path.name}"
+                names = {path.name for path in symbol_dir.iterdir() if path.is_file()}
+                for name in names:
+                    relative, path = f"{symbol_dir.name}/{name}", symbol_dir / name
+                    if name.endswith((".zst", BLOCK_SUFFIX)):
                         members.append(FileMember(_symbol_of(relative), relative, path))
+                    elif name.endswith((SEGMENT_SUFFIX, f"{SEGMENT_SUFFIX}.partial")):
+                        # Compressed, and about to go: the archive has its rows.
+                        if f"{name.removesuffix('.partial')}.zst" not in names:
+                            members.append(RawSegmentMember(_symbol_of(relative), relative, path))
             members.sort(key=lambda member: member.path)
         if hour < _current_hour():
             self._members[hour] = members

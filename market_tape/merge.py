@@ -16,7 +16,7 @@ The rule is the row's, never the venue's name:
 | a book of changes, and any a subscribe anchors | the update id is not past the book's | its ids chain onto the book (`market_tape/registry.py`, `book_chain`), whichever link has it |
 | a trade | the trade id is (its time, side, price and size where it has none) | the link that has it is level with the tape |
 | any other book, whole in every push | the update id is (the venue's stamp where it has none) | likewise |
-| a ticker, a liquidation, a candle | the venue's stamp and the content are, as often as one link says it: two equal liquidations in a push are two. A ticker its connection stamps for itself (`VenueSpec.ticker_stamped_by_connection`): the content is | likewise |
+| a ticker, a liquidation, a candle | the venue's stamp and the content are, as often as one link says it: two equal liquidations in a push are two. Where no stamp tells a ticker (`VenueSpec.ticker_by_content`): the content is | likewise |
 
 **Level with the tape.** A connection delivers in order and without a hole from
 its subscribe on, so everything it brings after a row the tape already has is
@@ -111,12 +111,12 @@ Row = dict[str, Any]
 class Topics(NamedTuple):
     """What the venue calls a row's stream: its topics, and whether a subscribe
     anchors them (`VenueAdapter.anchored_topics`) or a REST lane does (`rest_based_topics`);
-    and whether each connection stamps the venue's tickers for itself (`VenueSpec`)."""
+    and whether the venue's tickers are known by content alone (`VenueSpec.ticker_by_content`)."""
 
     names: tuple[str, ...]
     anchored: bool
     rest_based: bool
-    own_stamps: bool = False
+    by_content: bool = False
 
 
 class Leg:
@@ -280,12 +280,12 @@ class Rows:
         "anchor_hour", "awaited", "awaited_until", "answer", "waiting", "holding", "written", "like",
     )
 
-    def __init__(self, merger: Merger, ident: tuple[Any, str], names: tuple[str, ...], kind: str, anchored: bool, own_stamps: bool) -> None:
+    def __init__(self, merger: Merger, ident: tuple[Any, str], names: tuple[str, ...], kind: str, anchored: bool, by_content: bool) -> None:
         self.merger = merger
         self.what, self.symbol = ident
         self.names = names
         self.id_field, self.content, (self.stamped, self.unstamped), self.facts = _KINDS[kind]
-        if own_stamps and kind == KIND_TICKER:
+        if by_content and kind == KIND_TICKER:
             self.content = _ticker_content
         #: A subscribe brings the whole ticker, and one an hour is written.
         self.anchored = anchored and kind == KIND_TICKER
@@ -1195,12 +1195,12 @@ class Merger:
         return side
 
     def _stream(self, key: Any, kind: str, row: Row) -> Rows | Book:
-        names, anchored, rest_based, own_stamps = self.topics(row)
+        names, anchored, rest_based, by_content = self.topics(row)
         stream: Rows | Book
         if kind == KIND_BOOK_DELTA or kind == KIND_BOOK_SNAPSHOT and (anchored or rest_based):
             stream = Book(self, key, names, rest_based or self.chain == CHAIN_SNAPSHOT_LANE)
         else:
-            stream = Rows(self, key, names, kind, anchored, own_stamps)
+            stream = Rows(self, key, names, kind, anchored, by_content)
         self.streams[key] = stream
         stream.like = [{name: row[name] for name in ("kind", "depth", "interval") if name in row}]
         for name in names:

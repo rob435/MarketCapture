@@ -11,7 +11,7 @@ Records crypto-perpetual venues' public market data to an hourly tape on disk, s
 | Bitget USDT futures | `book:1000/50/5/1`, `trades`, `ticker`, `liquidations` |
 | Hyperliquid | `book:20/1`, `trades` with both wallets, `ticker`; it publishes no liquidations |
 
-Bybit's and Binance's streams were measured live by 2026-09-25, all but Binance's `book:1000`, its `/public/stream` path and its REST lanes. The other four were written on 2026-12-26 where no venue websocket could be reached: they are held to Tardis's own client on sample frames, and their first live hour is still to be read. [Adding a venue](market_tape/venues/README.md) is one module and one line.
+Every venue but Lighter was recorded live on 2027-01-01 beside Tardis's own client, which read the same streams at the same time, and the two compared ([`market_tape/parity.py`](market_tape/parity.py)): on Bybit every trade, ticker, liquidation, top of book and rebuilt book was the same; what differs on the others, and that it differs as much between two of Tardis's clients, each venue's module says. Not seen live: Lighter at all (held to Tardis's client on sample frames), and Binance's REST (its books' snapshots and its hourly lane). [Adding a venue](market_tape/venues/README.md) is one module and one line.
 
 What a tape holds:
 
@@ -54,7 +54,7 @@ python3 -m venv .venv
 ```bash
 .venv/bin/market-tape check  --config market_tape/examples/bybit-quickstart.toml
 .venv/bin/market-tape record --config market_tape/examples/bybit-quickstart.toml --root ./tape
-# Ctrl-C stops it. A stop leaves the open hour's segments raw; the next start compresses them.
+# Ctrl-C stops it. A stop leaves the open hour's segments raw, which the commands below read as they stand; the next start compresses them.
 .venv/bin/market-tape hours    ./tape
 .venv/bin/market-tape rows     ./tape --hours 2026-10-02T18 | head
 .venv/bin/market-tape coverage ./tape --hours 2026-10-02T18
@@ -85,7 +85,7 @@ ec convert tardis --venue binance --root /data/tape-tardis --archive <archive> -
 | `derivative_ticker` | `ticker` (and Binance's `open_interest` poll) | |
 | `liquidations` | `liquidations` | Bybit's `allLiquidation` states every liquidation, Binance's stream one a symbol a second |
 
-`quotes`, `book_snapshot_5`, `book_snapshot_25` and `trades_lean` are written when named in `--types`, Tardis's `PERPETUALS` files with `--grouped`. `tardis-meta` writes the instruments and exchange answers Tardis's API gives, going on from the last one it gave (`--seed`). `parity` compares our files with Tardis's of the same day.
+`quotes`, `book_snapshot_5`, `book_snapshot_25` and `trades_lean` are written when named in `--types`, Tardis's `PERPETUALS` files with `--grouped`. `tardis-meta` writes the instruments and exchange answers Tardis's API gives, going on from the last one it gave (`--seed`). `parity` compares our files with Tardis's of the same day, or with what Tardis's free client makes of the live streams ([`tools/tardis_live.mjs`](tools/tardis_live.mjs)), which outlasts a subscription.
 
 `local_timestamp` is this recorder's kernel receive stamp on the capture host, so the archive's receive times are the host's own and need no re-stamping. A day is exported only once the source holds its 24 hours (`--allow-partial` exports what is there); a symbol-day already in `<out>/<exchange>/exports.jsonl` is skipped, so the command is safe to run daily over a sliding window.
 

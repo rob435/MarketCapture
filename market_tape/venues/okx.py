@@ -41,8 +41,11 @@ connections a second an IP; a connection idle for 30 s is closed, which the
 recorder's `ping` prevents. OKX advises under 30 book channels a connection.
 
 From OKX's published docs, its live REST answers of 2026-12-26 and Tardis's
-mapper; never run against the live websocket. The replayed first liquidation
-message in particular is known from Tardis's mapper alone.
+mapper; run live on 2027-01-01 beside Tardis's own client
+(`market_tape/parity.py`): prints, books, tops and liquidations the same. A
+ticker is five channels' words, which reach two connections in different turns: 3 %
+of its stamps differ, as between two of Tardis's clients. The first liquidation
+message held one order of a second before; a replay was not seen.
 """
 
 from __future__ import annotations

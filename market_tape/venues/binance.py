@@ -79,16 +79,16 @@ the open-interest poll and the table reads) is what paces it:
 24-hour reconnect of ~550 diff symbols takes ~11 minutes to base them all,
 and the cells read `book_gap` until then.
 
-Measured versus assumed: the streams above were measured against the venue on
-the path-less `/stream` and on `/market/stream`; the diff book, the hourly
-lane and the `/public/stream` spelling were not. This sandbox cannot reach
-Binance (HTTP 451), so `@depth@0ms` and `/public/stream` are what
-tardis.dev's published channel details and client state, and every REST path
-and answer shape the lanes read, the `X-MBX-USED-WEIGHT-1M` header,
-`Retry-After`, the per-endpoint limits and the `U`/`u`/`pu` rules follow
-Binance's published USD-M documentation ("How to manage a local order book
-correctly", "Market Data Endpoints"). All are verified only against injected
-fetches and local fake servers in the tests.
+Measured versus assumed: the streams above were measured against the venue,
+`/public/stream` and `@depth@0ms` on 2027-01-01 (399,904 diffs of 20 names on two links,
+every one naming the one before it in `pu`), beside Tardis's own client
+(`market_tape/parity.py`): prints, tops, tickers and liquidations the same. The REST
+snapshots and the hourly lane were not: Binance's REST refused that host (HTTP
+451), so every REST path and answer shape the lanes read, the
+`X-MBX-USED-WEIGHT-1M` header, `Retry-After`, the per-endpoint limits and the
+`U`/`u` rules follow Binance's published USD-M documentation ("How to manage a
+local order book correctly", "Market Data Endpoints"), verified only against
+injected fetches and local fake servers in the tests.
 """
 
 from __future__ import annotations

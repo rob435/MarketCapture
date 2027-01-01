@@ -42,7 +42,11 @@ messages sent a minute. Four topics a coin over the 177 coins listed on
 2026-12-26 are 708 subscriptions; a second link of all of them does not fit.
 
 From Hyperliquid's published docs, its live `info` answers of 2026-12-26 and
-Tardis's mapper; never run against the live websocket.
+Tardis's mapper; run live on 2027-01-01 beside Tardis's own client
+(`market_tape/parity.py`): prints and tickers the same. The venue thins `bbo`,
+and now and then cuts a book's changes, for each connection apart: the two differ
+in about 1 % of tops, as two of Tardis's clients do, and in 9 of 1,803 readings of the
+book, each the same again at the next change.
 """
 
 from __future__ import annotations
@@ -392,4 +396,5 @@ SPEC = VenueSpec(
     tardis_exchange="hyperliquid",
     tardis_book_depth=BOOK_LEVELS,
     tardis_instruments=tardis_instruments,
+    ticker_by_content=True,
 )
