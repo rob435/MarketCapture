@@ -32,7 +32,7 @@ Readers rebuild the book at any moment, cut bars, grade the rows' quality, range
 | `zstd` on `PATH` | Recording and reading: segments are compressed and read through the command line tool |
 | `rclone` | `pack`, `fetch`, and `rclone:` sources |
 | `chrony` (or another disciplined clock) | A capture host: the receive stamp's error is the host clock's ([`deploy/chrony.conf`](deploy/chrony.conf)) |
-| A host the venue serves | Bybit refuses some regions outright (HTTP 403 from its CDN); Binance's REST answers 451 from restricted regions while its streams still flow, so a `listed` universe there holds nothing and names must be given |
+| A host the venue serves | Bybit refuses some regions outright (HTTP 403 from its CDN); Binance's REST answers 451 from restricted regions while its streams still flow, so a `listed` universe there holds nothing and names must be given. `market-tape preflight` says which a host is |
 
 ## Install
 
@@ -53,6 +53,7 @@ python3 -m venv .venv
 
 ```bash
 .venv/bin/market-tape check  --config market_tape/examples/bybit-quickstart.toml
+.venv/bin/market-tape preflight --config market_tape/examples/bybit-quickstart.toml --root ./tape   # can this machine record it?
 .venv/bin/market-tape record --config market_tape/examples/bybit-quickstart.toml --root ./tape
 # Ctrl-C stops it. A stop leaves the open hour's segments raw; the next start compresses them.
 .venv/bin/market-tape hours    ./tape
@@ -91,36 +92,39 @@ ec convert tardis --venue binance --root /data/tape-tardis --archive <archive> -
 
 ## A capture host
 
-[`deploy/`](deploy) runs both recorders on one Ubuntu host under systemd, packs and uploads every hour, and samples each recorder every minute. Its configs, [`deploy/capture/bybit-linear.toml`](deploy/capture/bybit-linear.toml) and [`binance-usdm.toml`](deploy/capture/binance-usdm.toml), record every listed USDT perpetual (Bybit: 50-level book, trades, ticker, liquidations, funding, account ratio; Binance: top of book, trades, ticker, open interest and liquidations). Each is commented with its measured volume and sized for a 96 GB disk shared by both and a 1 Gbps unmetered line: change `max_disk_gb`, `min_free_disk_gb` and `monthly_gb` to fit yours, then `market_tape check` it.
+One command takes an Ubuntu 24.04 host from nothing to a capture that is proven to write, and a running one to a newer version:
+
+```bash
+sudo git clone https://github.com/rob435/MarketCapture /opt/market-capture && \
+sudo /opt/market-capture/deploy/install.sh --tapes bybit-linear,binance-usdm --start
+
+# later, to take up a newer version: a few seconds of tape between the two
+sudo git -C /opt/market-capture pull --ff-only && sudo /opt/market-capture/deploy/install.sh --tapes bybit-linear,binance-usdm --start
+```
+
+[`deploy/install.sh`](deploy/install.sh) installs the packages, the user, the clock's servers, the venv and the units, asks [`market-tape preflight`](market_tape/preflight.py) of each tape whether it can be recorded here, enables the ones that pass and, with `--start`, starts them and waits until each one's `status.json` shows rows landing and none dropped. `--dry-run` prints every step and takes none; `--no-remote` ships nothing; `--remote-base REMOTE:PATH` names another store than `storagebox:market-tape`. It can be run again at any time: a recorder already on this version is not restarted, and nothing under `/etc/market-capture` is overwritten.
+
+It exits 0 when all that was asked for is in place, and otherwise ends with what is `left for you`. On a new host that is the store: put its host and user into `/etc/market-capture/rclone.conf`, have it take `/etc/market-capture/storagebox_ed25519.pub`, and run the command again. The recorders run meanwhile; nothing is packed or shipped until the remote has taken a file, stated its MD5 and deleted it. Ubuntu 22.04's Python is 3.10, which the recorder does not run on: the script says so, and takes a newer one once there is one (`ppa:deadsnakes/ppa`, `python3.12-venv`). `deploy/chrony.conf` names servers near Singapore; elsewhere put the nearest stratum 1 in `/etc/chrony/chrony.conf`, which is then yours and kept.
+
+The same question by hand, on a host being tried out or when a tape fails:
+
+```bash
+.venv/bin/market-tape preflight --config deploy/capture/bybit-linear.toml --root /var/lib/market-capture/bybit-linear
+.venv/bin/market-tape preflight --config deploy/capture/bybit-linear.toml --root /var/lib/market-capture/bybit-linear --running   # is the one that runs writing?
+```
+
+The tapes are the configs in [`deploy/capture/`](deploy/capture). [`bybit-linear.toml`](deploy/capture/bybit-linear.toml) and [`binance-usdm.toml`](deploy/capture/binance-usdm.toml) record every listed USDT perpetual (Bybit: 50-level book, trades, ticker, liquidations, funding, account ratio; Binance: top of book, trades, ticker, open interest and liquidations), each commented with its measured volume and sized for a 96 GB disk shared by both and a 1 Gbps unmetered line: change `max_disk_gb`, `min_free_disk_gb` and `monthly_gb` to fit yours. With `lighter-perp`, `okx-swap`, `bitget-futures` and `hyperliquid-perp` beside them the configs' `max_disk_gb` add up to more than 96 GB, which the script says.
 
 | Unit (`deploy/systemd/`) | Cadence | Does |
 | :--- | :--- | :--- |
 | `market-capture-bybit.service`, `market-capture-binance.service` | continuous | `record`, root `/var/lib/market-capture/<tape>`; `MemoryMax` is twice the config's `queue_max_mb` |
-| `market-capture@<tape>.service` | continuous | `record` of `deploy/capture/<tape>.toml`, root `/var/lib/market-capture/<tape>`, `MemoryMax` 1 GB: `lighter-perp`, `okx-swap`, `bitget-futures`, `hyperliquid-perp`. None is enabled below: with all six, the configs' `max_disk_gb` add up to more than 96 GB |
-| `market-tape-pack.timer` | hourly at :10 | `pack` of every tape to `storagebox:market-tape`, keeping 6 shipped hours locally; a tape with no root is skipped |
+| `market-capture@<tape>.service` | continuous | `record` of any other `deploy/capture/<tape>.toml`, root `/var/lib/market-capture/<tape>`, `MemoryMax` 1 GB |
+| `market-tape-pack.timer` | hourly at :10 | `pack` of every tape to the remote, keeping 6 shipped hours locally; a tape with no root is skipped |
 | `market-tape-metrics.timer` | every minute | `metrics`: each `status.json` appended to `/var/lib/market-capture/metrics/` and pushed as line protocol when `/etc/market-capture/metrics.env` names a sink |
 
-```bash
-sudo apt install python3-venv zstd rclone chrony
-sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin market-capture
-sudo git clone https://github.com/rob435/MarketCapture /opt/market-capture
-cd /opt/market-capture
-sudo python3 -m venv .venv && sudo .venv/bin/pip install -e '.[fast]'
-for config in deploy/capture/*.toml; do sudo .venv/bin/python -m market_tape check --config "$config"; done
+systemd restarts a recorder that exits, and one that hangs: each tells it that its writer and reader still move ([`market_tape/recorder/notify.py`](market_tape/recorder/notify.py)), and 15 minutes of silence end it with every thread's stack in the journal. A venue that is down is not a hang. Which tapes the last two units serve is in their `tapes.conf` drop-ins, which `install.sh` writes; `--keep-hours` and the roots are their `ExecStart` arguments.
 
-sudo install -m 0644 deploy/chrony.conf /etc/chrony/chrony.conf && sudo systemctl restart chrony
-sudo install -d -m 0750 /etc/market-capture
-sudo install -m 0600 deploy/rclone.conf.example /etc/market-capture/rclone.conf   # then set host, user, key
-sudo ssh-keygen -t ed25519 -N '' -f /etc/market-capture/storagebox_ed25519        # authorize the .pub on the remote
-sudo install -m 0600 deploy/metrics.env.example /etc/market-capture/metrics.env   # optional sink
-
-sudo install -m 0644 deploy/systemd/*.service deploy/systemd/*.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now market-capture-bybit.service market-capture-binance.service
-sudo systemctl enable --now market-tape-pack.timer market-tape-metrics.timer
-```
-
-A host that runs one recorder: enable only its unit, and drop the other's `--status` line from `market-tape-metrics.service`, or that recorder is sampled as absent every minute. `--keep-hours`, the remote and the roots are the units' `ExecStart` arguments.
+What of this has run, and where (2027-01-01): `install.sh`, the units, the watchdog, the upgrade from units without one, and the packing over SFTP ran under Ubuntu 24.04's own systemd 255, chrony 4.5 and rclone 1.60 in a container, against a local stand-in for the venue and an OpenSSH box. `preflight` ran against the live streams of all six venues, through a proxy, from a region where Bybit's and Binance's REST refuse. Not yet run: a host of its own, Ubuntu 22.04, a real NTP server behind `chronyc waitsync`, a Hetzner Storage Box, and a whole-universe recorder under the watchdog.
 
 ## Tests
 

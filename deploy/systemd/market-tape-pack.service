@@ -12,19 +12,22 @@ Group=root
 WorkingDirectory=/opt/market-capture
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=RCLONE_CONFIG=/etc/market-capture/rclone.conf
-# One run ships every declared tape; a tape with no root yet is skipped.
-# --keep-hours is the local sliding window: a shipped hour's segments are
-# deleted from the recorder's root once it has been over this long. An hour
-# not in the ledger is never deleted here. `storagebox` is the remote's name in
-# the rclone config (deploy/rclone.conf.example).
-ExecStart=/opt/market-capture/.venv/bin/python -m market_tape pack \
-    --tape bybit-linear=/var/lib/market-capture/bybit-linear \
+# One run ships every tape named here; a tape with no root yet is skipped.
+# deploy/install.sh says which, and to where, in this unit's `tapes.conf` drop-in,
+# over this default.
+Environment="TAPES=--tape bybit-linear=/var/lib/market-capture/bybit-linear \
     --tape binance-usdm=/var/lib/market-capture/binance-usdm \
     --tape lighter-perp=/var/lib/market-capture/lighter-perp \
     --tape okx-swap=/var/lib/market-capture/okx-swap \
     --tape bitget-futures=/var/lib/market-capture/bitget-futures \
-    --tape hyperliquid-perp=/var/lib/market-capture/hyperliquid-perp \
-    --remote-base storagebox:market-tape \
+    --tape hyperliquid-perp=/var/lib/market-capture/hyperliquid-perp"
+Environment=REMOTE_BASE=storagebox:market-tape
+# --keep-hours is the local sliding window: a shipped hour's segments are
+# deleted from the recorder's root once it has been over this long. An hour
+# not in the ledger is never deleted here. `storagebox` is the remote's name in
+# the rclone config (deploy/rclone.conf.example).
+ExecStart=/opt/market-capture/.venv/bin/python -m market_tape pack $TAPES \
+    --remote-base ${REMOTE_BASE} \
     --state-dir /var/lib/market-capture/pack \
     --stamp-file /var/lib/market-capture/receipts/pack.last-success \
     --keep-hours 6

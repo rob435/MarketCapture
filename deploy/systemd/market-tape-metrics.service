@@ -17,12 +17,12 @@ WorkingDirectory=/opt/market-capture
 # without the file, or with any of the three empty, samples stay on the host.
 EnvironmentFile=-/etc/market-capture/metrics.env
 Environment=PYTHONDONTWRITEBYTECODE=1
-# One `--status VENUE=PATH` per recorder this host runs; VENUE is the
-# sample's realm label. Drop the line of a recorder you do not run, or it is
-# sampled as absent every minute; add one for each market-capture@ unit you do.
-ExecStart=/opt/market-capture/.venv/bin/python -m market_tape metrics \
-    --status bybit=/var/lib/market-capture/bybit-linear/status.json \
-    --status binance=/var/lib/market-capture/binance-usdm/status.json \
+# One `--status VENUE=PATH` per recorder this host runs, VENUE the sample's realm
+# label: a recorder named here that does not run is sampled as absent every minute.
+# deploy/install.sh says which in this unit's `tapes.conf` drop-in, over this default.
+Environment="RECORDERS=--status bybit=/var/lib/market-capture/bybit-linear/status.json \
+    --status binance=/var/lib/market-capture/binance-usdm/status.json"
+ExecStart=/opt/market-capture/.venv/bin/python -m market_tape metrics $RECORDERS \
     --upload-stamp /var/lib/market-capture/receipts/pack.last-success \
     --state-dir /var/lib/market-capture/metrics
 NoNewPrivileges=true
