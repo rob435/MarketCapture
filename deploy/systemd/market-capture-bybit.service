@@ -50,9 +50,9 @@ ProcSubset=pid
 ProtectSystem=strict
 ProtectHome=true
 # systemd charges the tape's page cache to this unit. The capture queue's byte
-# bound (`queue_max_mb = 1024` in deploy/capture/bybit-linear.toml, which derives
-# it) is half of this ceiling; socket read-ahead, the process and its write pages
-# share the rest.
+# bound (`queue_max_mb` in deploy/capture/bybit-linear.toml, which derives it) is
+# three eighths of this ceiling; what two links a topic read ahead, the process and
+# its write pages share the rest.
 MemoryMax=2G
 LimitNOFILE=65536
 TasksMax=256

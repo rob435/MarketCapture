@@ -113,11 +113,11 @@ The same question by hand, on a host being tried out or when a tape fails:
 .venv/bin/market-tape preflight --config deploy/capture/bybit-linear.toml --root /var/lib/market-capture/bybit-linear --running   # is the one that runs writing?
 ```
 
-The tapes are the configs in [`deploy/capture/`](deploy/capture). [`bybit-linear.toml`](deploy/capture/bybit-linear.toml) and [`binance-usdm.toml`](deploy/capture/binance-usdm.toml) record every listed USDT perpetual (Bybit: 50-level book, trades, ticker, liquidations, funding, account ratio; Binance: top of book, trades, ticker, open interest and liquidations), each commented with its measured volume and sized for a 96 GB disk shared by both and a 1 Gbps unmetered line: change `max_disk_gb`, `min_free_disk_gb` and `monthly_gb` to fit yours. With `lighter-perp`, `okx-swap`, `bitget-futures` and `hyperliquid-perp` beside them the configs' `max_disk_gb` add up to more than 96 GB, which the script says.
+The tapes are the configs in [`deploy/capture/`](deploy/capture). [`bybit-linear.toml`](deploy/capture/bybit-linear.toml) and [`binance-usdm.toml`](deploy/capture/binance-usdm.toml) record every listed USDT perpetual (Bybit, over two connections a topic: 50-level book, trades, ticker, liquidations, funding, account ratio; Binance: top of book, trades, ticker, open interest and liquidations), each commented with its measured volume and sized for a 96 GB disk shared by both and a 1 Gbps unmetered line: change `max_disk_gb`, `min_free_disk_gb` and `monthly_gb` to fit yours. With `lighter-perp`, `okx-swap`, `bitget-futures` and `hyperliquid-perp` beside them the configs' `max_disk_gb` add up to more than 96 GB, which the script says.
 
 | Unit (`deploy/systemd/`) | Cadence | Does |
 | :--- | :--- | :--- |
-| `market-capture-bybit.service`, `market-capture-binance.service` | continuous | `record`, root `/var/lib/market-capture/<tape>`; `MemoryMax` is twice the config's `queue_max_mb` |
+| `market-capture-bybit.service`, `market-capture-binance.service` | continuous | `record`, root `/var/lib/market-capture/<tape>`; `MemoryMax` is what the config's `queue_max_mb` is derived from |
 | `market-capture@<tape>.service` | continuous | `record` of any other `deploy/capture/<tape>.toml`, root `/var/lib/market-capture/<tape>`, `MemoryMax` 1 GB |
 | `market-tape-pack.timer` | hourly at :10 | `pack` of every tape to the remote, keeping 6 shipped hours locally; a tape with no root is skipped |
 | `market-tape-metrics.timer` | every minute | `metrics`: each `status.json` appended to `/var/lib/market-capture/metrics/` and pushed as line protocol when `/etc/market-capture/metrics.env` names a sink |
