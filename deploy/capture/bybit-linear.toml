@@ -65,7 +65,9 @@ cadence = "hour"
 # The capture host these figures are sized for has unmetered / 32 TB bandwidth
 # on a 1 Gbps line. The reader offers no permessage-deflate (market_tape/reader.py), so
 # every inbound byte is uncompressed; `lm_recorder_projected_month_gb` reads the pace
-# against this allowance, both links counted. Empty shed list guarantees no orderbooks or prints are ever
+# against this allowance, both links counted. Measured 2027-01-01 07:31 UTC, a quiet hour, 423
+# names: 1.22 MB/s, ~3,200 GB a month, for a third of a core and 110 MB of memory; a wild day
+# is several times that. Empty shed list guarantees no orderbooks or prints are ever
 # dropped.
 monthly_gb = 10000
 shed = []
