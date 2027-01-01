@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import gzip
+import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from market_tape.parity import ParityError, compare, compare_file, main, number
+from market_tape.parity import ParityError, client_files, compare, compare_file, main, number
 from market_tape.tardis import COLUMNS
 
 DAY = "2026-12-01"
@@ -140,3 +142,76 @@ def test_the_command_exits_by_the_verdict(tmp_path: Path, capsys: pytest.Capture
     with pytest.raises(SystemExit) as refused:
         main([*arguments[:-1], "nonsense"])
     assert refused.value.code == 2
+
+
+# ------------------------------------------------- Tardis's client, run live
+
+
+SECOND = 1_000_000
+
+
+def heard(path: Path, *messages: dict[str, Any], tail: str = "") -> Path:
+    """A run of tools/tardis_live.mjs, each message received 40 ms after its stamp."""
+
+    path.write_text(
+        "".join(
+            json.dumps({"symbol": "BTCUSDT", "exchange": "bybit", "localTimestamp": message["timestamp"] + 40_000, **message}) + "\n"
+            for message in messages
+        )
+        + tail
+    )
+    return path
+
+
+def client_trade(at: float, ident: str) -> dict[str, Any]:
+    return {"type": "trade", "timestamp": T0 + int(at * SECOND), "id": ident, "price": 1.5, "amount": 2, "side": "buy"}
+
+
+def client_book(at: float, snapshot: bool, bid: float) -> dict[str, Any]:
+    levels = [{"price": 1.5, "amount": bid}]
+    return {"type": "book_change", "timestamp": T0 + int(at * SECOND), "isSnapshot": snapshot, "bids": levels, "asks": []}
+
+
+def test_a_live_run_of_tardiss_client_is_compared_over_what_both_heard(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def level(at: float, snapshot: str, bid: str) -> str:
+        return f"{T0 + int(at * SECOND)},{T0 + int(at * SECOND) + 9},{snapshot},bid,1.5,{bid}"
+
+    # The client came at 100 s and left at 160 s. What it has of its first and last moments,
+    # and what we have of the time around them, is neither side's fault.
+    theirs = heard(
+        tmp_path / "theirs.jsonl",
+        client_book(100, True, 3),
+        client_trade(101, "a list from before the recorder's"),
+        {"type": "liquidation", "timestamp": T0 + 120 * SECOND, "price": 1e-7, "amount": 4, "side": "sell"},
+        client_trade(120, "b"),
+        client_book(130, False, 7),
+        {"type": "disconnect", "timestamp": T0 + 131 * SECOND, "symbols": ["BTCUSDT"]},
+        client_trade(160, "the last"),
+        tail='{"type":"trade","sym',
+    )
+    ours = tmp_path / "ours"
+    write(ours, "trades", [trade("ours before", 90 * SECOND), trade("b", 120 * SECOND)])
+    write(ours, "liquidations", [f"{T0 + 120 * SECOND},{T0 + 120 * SECOND + 9},,sell,0.0000001,4"])
+    write(ours, "incremental_book_L2", [level(1, "true", "3"), level(130, "false", "7"), level(170, "false", "9")])
+    arguments = [str(ours), str(theirs), "--exchange", "bybit", "--days", DAY]
+    code = main(arguments)
+    said = capsys.readouterr().out
+    assert code == 0, said
+    assert "from 2026-12-01T00:01:45.040+00:00 to 2026-12-01T00:02:35.040+00:00, 1 connections lost by the client" in said
+    assert "trades BTCUSDT: matched 1, missing 0, extra 0" in said and "3 of 3 files pass" in said
+
+    write(ours, "trades", [trade("ours before", 90 * SECOND)])
+    write(ours, "incremental_book_L2", [level(1, "true", "3")])
+    assert main(arguments) == 1
+    said = capsys.readouterr().out
+    assert "missing id b" in said and "bid 1: ours [('1.5', '3')], theirs [('1.5', '7')]" in said
+
+
+def test_a_file_that_is_no_run_of_the_client_is_refused(tmp_path: Path) -> None:
+    for text in ("", "timestamp,price\n", '{"type":"book_snapshot","timestamp":1}\n'):
+        path = tmp_path / "theirs.jsonl"
+        path.write_text(text)
+        with pytest.raises(ParityError):
+            client_files(path, tmp_path / "out", "bybit")

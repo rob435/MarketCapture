@@ -11,6 +11,7 @@ import pytest
 
 from market_tape.book import Book
 from market_tape.config import ConfigError, load_config, parse_feed
+from market_tape.recorder.links import Links
 from market_tape.schema import parse_row
 from market_tape.venues import adapter_for, bitget, validate_config
 from market_tape.venues.bitget import BitgetAdapter
@@ -231,3 +232,36 @@ def test_the_instrument_table_as_tardis_states_it() -> None:
     dated = made["ETHCMH27"]
     assert (dated["type"], dated["contractType"], dated["settlementCurrency"]) == ("future", "inverse_future", "ETH")
     assert (dated["listing"], dated["expiry"]) == ("2026-09-25T07:59:27.585Z", "2027-03-26T08:00:00.000Z")
+
+
+# --------------------------------------------------------------- two links
+
+
+def test_one_ticker_stamped_by_each_connection_is_one_row() -> None:
+    """Live on 2027-01-01: the venue pushes the same ticker down both links, and
+    each connection puts a stamp of its own on it, a millisecond or three apart."""
+
+    links = Links((BitgetAdapter(), BitgetAdapter()), hourly=True)
+    links.legs = {1: 0, 2: 1}
+    ticker = {
+        "highPrice24h": "0.295", "lowPrice24h": "0.2473", "openPrice24h": "0.2664", "lastPrice": "0.2495",
+        "turnover24h": "2513417.8819", "volume24h": "9483459", "bid1Price": "0.2497", "ask1Price": "0.2498",
+        "bid1Size": "4763", "ask1Size": "1039", "price24hPcnt": "-0.06344", "indexPrice": "0.249488",
+        "markPrice": "0.2495", "fundingRate": "0.000013", "openInterest": "6255392", "deliveryTime": "",
+        "deliveryStartTime": "", "deliveryStatus": "", "nextFundingTime": "1798786800000",
+    }
+    tape = []
+    sent = 1_798_784_787_405
+    for at, (link, stamp, last) in enumerate(
+        [(1, 0, "0.2495"), (2, 2, "0.2495"), (2, 300, "0.2496"), (1, 299, "0.2496"), (1, 600, "0.2495"), (2, 600, "0.2495")]
+    ):
+        frame = json.dumps(
+            {"action": "snapshot", "arg": {"instType": "usdt-futures", "topic": "ticker", "symbol": "ICNTUSDT"},
+             "data": [{**ticker, "lastPrice": last}], "ts": sent + stamp}
+        ).encode()
+        now = (sent + 70) * 1_000_000 + at * 100_000_000
+        tape += links.take(link, frame, now, now)[1]
+    assert [(row["values"]["last_price"], row["exchange_system_ts_ns"] // 1_000_000 - sent) for row in tape] == [
+        ("0.2495", 0), ("0.2496", 300), ("0.2495", 600),
+    ]
+    assert [leg["only"] for leg in links.merger.status()] == [0, 0]

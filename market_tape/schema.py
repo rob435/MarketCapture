@@ -37,7 +37,7 @@ print), `exchange_engine_ts_ns` when its matching engine produced it,
 
 Prices and sizes are stored as the venue's own decimal text, so no digit is
 lost: inside book levels, and since schema 3 on trades (`price`, `qty`),
-liquidations (`qty`, `bankruptcy_price`) and every ticker value but
+liquidations (`qty`, `bankruptcy_price`, `average_price`) and every ticker value but
 `next_funding_time_ms`. A row of schema 1 or 2 holds those as JSON numbers,
 and a value no venue wrote as text (Binance's `open_interest_value`, worked
 out here) is a number in any schema; a reader takes both. The typed rows
@@ -48,7 +48,10 @@ A trade row names both parties, `buyer` and `seller` (wallet addresses),
 where the venue does (Hyperliquid); elsewhere it carries neither key.
 
 A liquidation's `qty` is what the liquidating order filled. A Binance row
-of schema 2 states what the order asked for instead.
+of schema 2 states what the order asked for instead. `average_price` is the
+price it filled at, where the venue states one beside the order's own
+(Binance); elsewhere the row carries no such key. Binance rows written before
+2027-01-01 lack it too, and only the raw journal holds what it was.
 """
 
 from __future__ import annotations
@@ -314,6 +317,7 @@ def liquidation_row(
     bankruptcy_price: Number,
     local_receive_mono_ns: int = 0,
     liquidation_id: str = "",
+    average_price: Number | None = None,
 ) -> dict[str, Any]:
     if position_side not in SIDES:
         raise SchemaError(f"liquidation side must be Buy or Sell, got {position_side!r}")
@@ -331,6 +335,8 @@ def liquidation_row(
     }
     if liquidation_id:
         row["liquidation_id"] = str(liquidation_id)
+    if average_price is not None:
+        row["average_price"] = kept_number(average_price, "average_price")
     return row
 
 

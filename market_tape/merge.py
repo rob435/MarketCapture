@@ -16,7 +16,7 @@ The rule is the row's, never the venue's name:
 | a book of changes, and any a subscribe anchors | the update id is not past the book's | its ids chain onto the book (`market_tape/registry.py`, `book_chain`), whichever link has it |
 | a trade | the trade id is (its time, side, price and size where it has none) | the link that has it is level with the tape |
 | any other book, whole in every push | the update id is (the venue's stamp where it has none) | likewise |
-| a ticker, a liquidation, a candle | the venue's stamp and the content are, as often as one link says it: two equal liquidations in a push are two | likewise |
+| a ticker, a liquidation, a candle | the venue's stamp and the content are, as often as one link says it: two equal liquidations in a push are two. A ticker its connection stamps for itself (`VenueSpec.ticker_stamped_by_connection`): the content is | likewise |
 
 **Level with the tape.** A connection delivers in order and without a hole from
 its subscribe on, so everything it brings after a row the tape already has is
@@ -63,9 +63,16 @@ other brought, by the venue's stamps; a ticker without one (Hyperliquid's) is
 then written twice. A venue that cuts its book's changes differently for each
 connection (Lighter may, Hyperliquid may) has chains that meet only by chance:
 the tape follows one link, and when that one drops, the other's book is taken
-again, a round trip of changes. A venue that stamps each connection's tickers
-for itself has every one of them written twice. Which venues do either was not
-checked against one: a high `redundancy.legs[].only` in `status.json` says it.
+again, a round trip of changes. A ticker known by its content alone, that one link
+missed and that comes back word for word within the memory, is taken for the
+copy still owed.
+
+Measured on 2027-01-01, about a minute of two links each: Bybit, Binance and OKX
+send both the same messages (OKX 14,705 trades of 14,705). So do Bitget and
+Hyperliquid but for 2 % of `books1`, `bbo` and contexts, which each connection
+thins for itself. Only Bitget stamps a ticker by connection. Lighter was not
+reached. A `redundancy.legs[].only` in `status.json` that keeps
+growing while both are up says a venue has changed.
 """
 
 from __future__ import annotations
@@ -103,11 +110,13 @@ Row = dict[str, Any]
 
 class Topics(NamedTuple):
     """What the venue calls a row's stream: its topics, and whether a subscribe
-    anchors them (`VenueAdapter.anchored_topics`) or a REST lane does (`rest_based_topics`)."""
+    anchors them (`VenueAdapter.anchored_topics`) or a REST lane does (`rest_based_topics`);
+    and whether each connection stamps the venue's tickers for itself (`VenueSpec`)."""
 
     names: tuple[str, ...]
     anchored: bool
     rest_based: bool
+    own_stamps: bool = False
 
 
 class Leg:
@@ -236,6 +245,11 @@ def _ticker_key(row: Mapping[str, Any]) -> int:
     return hash((row["exchange_system_ts_ns"], row["cross_sequence"], *values, *values.values()))
 
 
+def _ticker_content(row: Mapping[str, Any]) -> int:
+    values = row["values"]
+    return hash((row["cross_sequence"], *values, *values.values()))
+
+
 def _kline_key(row: Mapping[str, Any]) -> int:
     return hash((row["exchange_system_ts_ns"], row["start_ms"], row["confirmed"], row["close"], row["volume"]))
 
@@ -266,11 +280,13 @@ class Rows:
         "anchor_hour", "awaited", "awaited_until", "answer", "waiting", "holding", "written", "like",
     )
 
-    def __init__(self, merger: Merger, ident: tuple[Any, str], names: tuple[str, ...], kind: str, anchored: bool) -> None:
+    def __init__(self, merger: Merger, ident: tuple[Any, str], names: tuple[str, ...], kind: str, anchored: bool, own_stamps: bool) -> None:
         self.merger = merger
         self.what, self.symbol = ident
         self.names = names
         self.id_field, self.content, (self.stamped, self.unstamped), self.facts = _KINDS[kind]
+        if own_stamps and kind == KIND_TICKER:
+            self.content = _ticker_content
         #: A subscribe brings the whole ticker, and one an hour is written.
         self.anchored = anchored and kind == KIND_TICKER
         self.book = kind == KIND_BOOK_SNAPSHOT
@@ -1179,12 +1195,12 @@ class Merger:
         return side
 
     def _stream(self, key: Any, kind: str, row: Row) -> Rows | Book:
-        names, anchored, rest_based = self.topics(row)
+        names, anchored, rest_based, own_stamps = self.topics(row)
         stream: Rows | Book
         if kind == KIND_BOOK_DELTA or kind == KIND_BOOK_SNAPSHOT and (anchored or rest_based):
             stream = Book(self, key, names, rest_based or self.chain == CHAIN_SNAPSHOT_LANE)
         else:
-            stream = Rows(self, key, names, kind, anchored)
+            stream = Rows(self, key, names, kind, anchored, own_stamps)
         self.streams[key] = stream
         stream.like = [{name: row[name] for name in ("kind", "depth", "interval") if name in row}]
         for name in names:

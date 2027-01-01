@@ -62,6 +62,9 @@ class VenueSpec:
     #: Its `id` is how Tardis spells the symbol in a file name and a `symbol`
     #: column; a venue without this hook is spelled as its tape symbols are.
     tardis_instruments: Callable[[Iterable[Mapping[str, Any]]], dict[str, dict[str, Any]]] | None = None
+    #: Each connection puts a stamp of its own on a ticker, so one that two
+    #: connections bring is known by what it says (`market_tape/merge.py`).
+    ticker_stamped_by_connection: bool = False
     #: What a tape symbol of this venue looks like, upper case, whole match.
     symbol_pattern: str = r"[A-Z0-9]+"
 

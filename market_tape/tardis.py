@@ -28,7 +28,7 @@ client the oracle its values are held to (`tests/market_tape/fixtures/tardis_ora
 | `book_ticker` | book rows of depth 1 (Bybit `orderbook.1`, Binance `bookTicker`) | One row per top of book the venue pushed; an empty side is empty columns |
 | `trades`, `trades_lean` | `public_trade` | `timestamp` is the trade's own time, `side` the taker's. The lean file (needs polars) holds floats and each trade id once |
 | `derivative_ticker` | `ticker` | A row carries every field the day has stated so far and is written when one of them changed in value. `timestamp` is the newest the venue has sent; a REST poll (Binance's open interest) does not move it. A price that is not above zero is none. `predicted_funding_rate` is empty (neither venue states one) |
-| `liquidations` | `liquidation` | `side` is the liquidating order's: a liquidated long (`position_side` `Buy`) is `sell` |
+| `liquidations` | `liquidation` | `side` is the liquidating order's: a liquidated long (`position_side` `Buy`) is `sell`. `price` is the average it filled at where the venue states one (Binance), as Tardis's files have since 2026-12-29 |
 
 A price or size is the venue's own decimal text, digit for digit: `95412.40` where Tardis, which
 passes it through a double, writes `95412.4`. A value the tape holds as a number (trades and
@@ -904,7 +904,8 @@ def _liquidation(out: _Out, row: Mapping[str, Any]) -> None:
     venue_us, local_us = _event_stamps(row)
     # Tardis states the liquidating order's side: a long is closed by a sell.
     side = {"Buy": "sell", "Sell": "buy"}.get(str(row.get("position_side")), "unknown")
-    price, amount = _text(row.get("bankruptcy_price")), _text(row.get("qty"))
+    # Binance states what the order filled at beside its limit, and Tardis writes the first.
+    price, amount = _text(row.get("average_price", row.get("bankruptcy_price"))), _text(row.get("qty"))
     out.lines.append(f"{out.prefix}{venue_us},{out.local(_stamp(local_us))},{row.get('liquidation_id') or ''},{side},{price},{amount}")
 
 

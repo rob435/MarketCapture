@@ -2,7 +2,7 @@
 //
 //   node golden.mjs PACKAGE EXCHANGE FRAMES > FRAMES_WITHOUT_SUFFIX.tardis.jsonl
 //
-// PACKAGE is an unpacked `tardis-dev` npm package, made with 20.1.1; it is never committed. A line whose `expect` is
+// PACKAGE is an unpacked `tardis-dev` npm package, made with 21.0.2; it is never committed. A line whose `expect` is
 // "none" or "raises" is not fed: Tardis's mappers assume a frame they can read.
 import { readFileSync } from 'node:fs'
 import path from 'node:path'

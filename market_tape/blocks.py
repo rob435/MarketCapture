@@ -38,8 +38,9 @@ A trade's, ticker's or liquidation's record holds its numbers as doubles, for
 a reader that scans them. Version 2 adds the text table after the records: one
 `<u4` a number (`TEXT_FIELDS`, in order), the dictionary id of the text the
 venue wrote it in, or `NO_TEXT` where the row held a JSON number, so a row
-comes back digit for digit. A version 1 file has no such table and reads as it
-always did; the records themselves are the same in both.
+comes back digit for digit. Version 3 adds a liquidation's `average_price` to its
+table. A version 1 file has no text table, a version 2 one no such column, and each
+reads as it always did; the records themselves are the same in all three.
 
 The block payload is compressed with the `zstd` command the recorder already
 requires (codec 1) or stored raw (codec 0). Every integer is little-endian.
@@ -105,9 +106,9 @@ logger = logging.getLogger(__name__)
 FILE_MAGIC = b"LMTAPE1\0"
 INDEX_MAGIC = b"LMTIDX1\0"
 BLOCK_MAGIC = b"LMBK"
-VERSION = 2
-#: The versions a reader takes; 1 has no text tables.
-VERSIONS = (1, 2)
+VERSION = 3
+#: The versions a reader takes (`text_fields`).
+VERSIONS = (1, 2, 3)
 #: The manifest receipt one block file leaves behind.
 RECEIPT_KIND = "segment_blocks"
 #: Rows per group before a block is cut: about 4 MB of raw book records.
@@ -251,10 +252,19 @@ RECORD_DTYPES = {
 TEXT_FIELDS: Mapping[str, tuple[str, ...]] = {
     KIND_TRADE: ("price", "qty", "buyer", "seller"),
     KIND_TICKER: TICKER_VALUE_FIELDS,
-    KIND_LIQUIDATION: ("qty", "bankruptcy_price", "liquidation_id"),
+    KIND_LIQUIDATION: ("qty", "bankruptcy_price", "liquidation_id", "average_price"),
 }
 #: A text table's entry for a number the row held as one.
 NO_TEXT = 0xFFFFFFFF
+
+
+def text_fields(kind: str, version: int = VERSION) -> tuple[str, ...]:
+    """The columns of a kind's text table in a file of that version."""
+
+    fields = TEXT_FIELDS.get(kind, ()) if version > 1 else ()
+    return tuple(name for name in fields if version > 2 or name != "average_price")
+
+
 _TEXT = np.dtype("<u4")
 
 _COMMON_KEYS = {"kind", "venue", "symbol", "local_receive_ts_ns", "local_receive_mono_ns"}
@@ -279,7 +289,7 @@ KNOWN_KEYS = {
     KIND_TRADE: _COMMON_KEYS | {"exchange_system_ts_ns", "exchange_ts_ns", "trade_id", "price", "qty", "side", "buyer", "seller"},
     KIND_TICKER: _COMMON_KEYS | {"exchange_system_ts_ns", "message_type", "cross_sequence", "values"},
     KIND_LIQUIDATION: _COMMON_KEYS
-    | {"exchange_system_ts_ns", "exchange_ts_ns", "position_side", "qty", "bankruptcy_price", "liquidation_id"},
+    | {"exchange_system_ts_ns", "exchange_ts_ns", "position_side", "qty", "bankruptcy_price", "liquidation_id", "average_price"},
     KIND_KLINE: _COMMON_KEYS
     | {
         "interval",
@@ -422,7 +432,7 @@ def _encode_records(
 
     strings = _Interner()
     texts: list[int] = []
-    text_fields = TEXT_FIELDS.get(kind, ())
+    columns = text_fields(kind)
     levels: list[tuple[int, int]] = []
     records: list[tuple[Any, ...]] = []
     for seq, row in rows:
@@ -436,9 +446,9 @@ def _encode_records(
             _int(row, "local_receive_ts_ns"),
             _int(row, "local_receive_mono_ns"),
         )
-        if text_fields:
+        if columns:
             held = row.get("values") or {} if kind == KIND_TICKER else row
-            for name in text_fields:
+            for name in columns:
                 value = held.get(name)
                 texts.append(strings.id(value) if type(value) is str and value else NO_TEXT)
         if kind in (KIND_BOOK_SNAPSHOT, KIND_BOOK_DELTA):
@@ -572,9 +582,9 @@ def _encode_records(
 
 
 def _decode_records(
-    kind: str, strings: list[str], records: np.ndarray, levels: np.ndarray, texts: np.ndarray
+    kind: str, strings: list[str], records: np.ndarray, levels: np.ndarray, texts: np.ndarray, columns: Sequence[str]
 ) -> list[tuple[int, dict[str, Any]]]:
-    """The block's rows; `texts` is its text table, empty for a kind or a version without one."""
+    """The block's rows; `texts` is its text table of `columns`, empty for a kind or a version without one."""
 
     out: list[tuple[int, dict[str, Any]]] = []
     if kind in (KIND_BOOK_SNAPSHOT, KIND_BOOK_DELTA):
@@ -732,9 +742,8 @@ def _decode_records(
     else:  # pragma: no cover - KIND_NAMES routes here
         raise BlockError(f"unknown row kind {kind!r}")
     if len(texts):
-        fields = TEXT_FIELDS[kind]
-        for at, name in enumerate(fields):
-            column = texts[at :: len(fields)]
+        for at, name in enumerate(columns):
+            column = texts[at :: len(columns)]
             for index in np.flatnonzero(column != NO_TEXT).tolist():
                 row = out[index][1]
                 held = row["values"] if kind == KIND_TICKER else row
@@ -1112,14 +1121,15 @@ class BlockReader:
         dtype = RECORD_DTYPES[entry.kind]
         records_end = dict_len + rows * dtype.itemsize
         levels_end = records_end + level_count * _LEVEL.itemsize
-        text_count = rows * len(TEXT_FIELDS.get(entry.kind, ())) if version > 1 else 0
+        columns = text_fields(entry.kind, version)
+        text_count = rows * len(columns)
         if levels_end + text_count * _TEXT.itemsize != len(raw):
             raise BlockCorrupt(f"{where} payload does not match its counts", entry)
         records = np.frombuffer(raw, dtype=dtype, count=rows, offset=dict_len)
         levels = np.frombuffer(raw, dtype=_LEVEL, count=level_count, offset=records_end)
         texts = np.frombuffer(raw, dtype=_TEXT, count=text_count, offset=levels_end)
         try:
-            decoded = _decode_records(entry.kind, strings, records, levels, texts)
+            decoded = _decode_records(entry.kind, strings, records, levels, texts, columns)
         except (IndexError, ValueError) as exc:
             raise BlockCorrupt(f"{where} names a string its dictionary lacks: {exc}", entry) from exc
         if any(not (min_ts <= row["local_receive_ts_ns"] <= max_ts) for _, row in decoded):

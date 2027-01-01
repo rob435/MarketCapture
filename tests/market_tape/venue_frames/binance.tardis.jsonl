@@ -6,5 +6,5 @@
 {"type":"trade","symbol":"BTCUSDT","exchange":"binance-futures","id":"8121136412","price":83680.1,"amount":0.25,"side":"buy","timestamp":1798286400009000,"localTimestamp":1798286400011000}
 {"type":"derivative_ticker","symbol":"BTCUSDT","exchange":"binance-futures","fundingRate":0.0001,"fundingTimestamp":1798300800000000,"indexPrice":83702.55,"markPrice":83681.2,"timestamp":1798286400010000,"localTimestamp":1798286400013000}
 {"type":"derivative_ticker","symbol":"BTCUSDT","exchange":"binance-futures","lastPrice":83680.1,"fundingRate":0.0001,"fundingTimestamp":1798300800000000,"indexPrice":83702.55,"markPrice":83681.2,"timestamp":1798286400011000,"localTimestamp":1798286400014000}
-{"type":"liquidation","symbol":"BTCUSDT","exchange":"binance-futures","price":83500.1,"amount":0.014,"side":"sell","timestamp":1798286400012000,"localTimestamp":1798286400015000}
-{"type":"liquidation","symbol":"BTCUSDT","exchange":"binance-futures","price":83900,"amount":0.5,"side":"buy","timestamp":1798286400013000,"localTimestamp":1798286400016000}
+{"type":"liquidation","symbol":"BTCUSDT","exchange":"binance-futures","price":83510,"amount":0.014,"side":"sell","timestamp":1798286400012000,"localTimestamp":1798286400015000}
+{"type":"liquidation","symbol":"BTCUSDT","exchange":"binance-futures","price":83890.1,"amount":0.5,"side":"buy","timestamp":1798286400013000,"localTimestamp":1798286400016000}

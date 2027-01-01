@@ -501,7 +501,8 @@ class LighterAdapter:
             # A first subscribe's list is what traded before the tape: noted, not written.
             write = not snapshot or seen is not None
             brought[key] = []
-            for entry in entries:
+            # The venue lists a message's prints newest first; the tape holds them as they happened.
+            for entry in reversed(entries):
                 if int(entry.get("market_id", ident)) != ident:
                     raise ValueError(f"a Lighter print of market {entry['market_id']} on the channel of {ident}")
                 number = int(entry["trade_id"])

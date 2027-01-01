@@ -507,7 +507,7 @@ def test_a_print_that_names_its_parties_keeps_them_and_one_that_does_not_gains_n
         assert [row for _, row in reader.rows()] == rows
 
 
-def test_a_liquidations_id_is_kept_where_the_venue_gives_one(tmp_path: Path) -> None:
+def test_a_liquidations_id_and_fill_price_are_kept_where_the_venue_gives_them(tmp_path: Path) -> None:
     common = {
         "venue": "lighter", "symbol": "BTCUSDT", "exchange_system_ts_ns": T, "exchange_ts_ns": T, "position_side": "Buy",
         "qty": "0.5", "bankruptcy_price": "88000.1",
@@ -515,12 +515,38 @@ def test_a_liquidations_id_is_kept_where_the_venue_gives_one(tmp_path: Path) -> 
     rows = [
         liquidation_row(**common, local_receive_ts_ns=T, liquidation_id="8801"),
         liquidation_row(**common, local_receive_ts_ns=T + 1),
+        liquidation_row(**common, local_receive_ts_ns=T + 2, average_price="88010.0"),
     ]
     assert rows[0]["liquidation_id"] == "8801" and "liquidation_id" not in rows[1]
+    assert rows[2]["average_price"] == "88010.0" and "average_price" not in rows[1]
     path = tmp_path / "segment-000000.lmtb"
     writer = BlockWriter(path, venue="lighter", symbol="BTCUSDT", codec="none")
     for row in rows:
         writer.append(row)
     writer.close()
+    with BlockReader(path) as reader:
+        assert [row for _, row in reader.rows()] == rows
+
+
+def test_a_version_2_file_reads_as_it_was_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One written before a liquidation had an `average_price`: its text table is a column short."""
+
+    rows = [
+        liquidation_row(
+            venue="lighter", symbol="BTCUSDT", exchange_system_ts_ns=T, exchange_ts_ns=T, position_side="Buy",
+            qty="0.5", bankruptcy_price="88000.1", liquidation_id=str(at), local_receive_ts_ns=T + at,
+        )
+        for at in (8801, 8802)
+    ]
+    path = tmp_path / "segment-000000.lmtb"
+    now = blocks.text_fields
+    with monkeypatch.context() as older:
+        older.setattr(blocks, "VERSION", 2)
+        older.setattr(blocks, "text_fields", lambda kind, version=2: now(kind, version))
+        writer = BlockWriter(path, venue="lighter", symbol="BTCUSDT", codec="none")
+        for row in rows:
+            writer.append(row)
+        writer.close()
+    assert path.read_bytes()[8:10] == (2).to_bytes(2, "little")
     with BlockReader(path) as reader:
         assert [row for _, row in reader.rows()] == rows

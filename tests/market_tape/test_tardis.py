@@ -453,7 +453,7 @@ def test_a_binance_symbol_day_exports_its_ticker_open_interest_liquidations_and_
     rows += frame(
         60,
         "!forceOrder@arr",
-        {"e": "forceOrder", "E": day_ms + 59, "o": {"s": "BTCUSDT", "S": "BUY", "q": "1", "p": "83900", "X": "FILLED", "z": "1", "T": day_ms + 58}},
+        {"e": "forceOrder", "E": day_ms + 59, "o": {"s": "BTCUSDT", "S": "BUY", "q": "1", "p": "83900", "ap": "83890.1", "X": "FILLED", "z": "1", "T": day_ms + 58}},
     )
     rows += frame(
         70,
@@ -495,10 +495,11 @@ def test_a_binance_symbol_day_exports_its_ticker_open_interest_liquidations_and_
     assert tickers[0]["open_interest"] == "" and tickers[0]["last_price"] == ""
 
     liquidations = _read(out / "liquidations" / DAY / "BTCUSDT.csv.gz")
-    # A SELL liquidation order closes a long: Tardis states the order's side, as Binance does.
+    # A SELL liquidation order closes a long: Tardis states the order's side, as Binance does,
+    # and the average price it filled at rather than its limit.
     assert [(row["side"], row["price"], row["amount"], row["timestamp"]) for row in liquidations] == [
-        ("sell", "83500.5", "0.014", str(day_us + 48_000)),
-        ("buy", "83900", "1", str(day_us + 58_000)),
+        ("sell", "83510.0", "0.014", str(day_us + 48_000)),
+        ("buy", "83890.1", "1", str(day_us + 58_000)),
     ]
 
     (top,) = _read(out / "book_ticker" / DAY / "BTCUSDT.csv.gz")

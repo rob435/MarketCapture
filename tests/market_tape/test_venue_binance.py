@@ -338,7 +338,7 @@ def force_order_frame(order_side: str, status: str = "FILLED", filled: str = "0.
     return frame(
         "!forceOrder@arr",
         {"e": "forceOrder", "E": 1568014460893,
-         "o": {"s": "BTCUSDT", "S": order_side, "o": "LIMIT", "f": "IOC", "q": "0.014", "p": "9910", "ap": "9910",
+         "o": {"s": "BTCUSDT", "S": order_side, "o": "LIMIT", "f": "IOC", "q": "0.014", "p": "9910", "ap": "9908.5",
                "X": status, "l": filled, "z": filled, "T": 1568014460890}},
     )
 
@@ -357,16 +357,19 @@ def test_liquidation_position_side_is_the_other_side_of_the_order() -> None:
         "position_side": "Buy",
         "qty": "0.014",
         "bankruptcy_price": "9910",
+        "average_price": "9908.5",
     }
     assert adapter.normalize(force_order_frame("BUY"), RECEIVED)[0]["position_side"] == "Sell"
 
 
 def test_a_liquidation_is_a_filled_order_sized_by_what_it_filled() -> None:
     """As Tardis reads the stream: the accumulated fill `z`, not the quantity
-    asked for, and no row for an order in any other state."""
+    asked for, an expired order's filled part, and no row for one in any other state."""
 
     adapter = BinanceAdapter()
     assert adapter.normalize(force_order_frame("SELL", filled="0.009"), RECEIVED)[0]["qty"] == "0.009"
+    assert adapter.normalize(force_order_frame("SELL", status="EXPIRED", filled="0.009"), RECEIVED)[0]["qty"] == "0.009"
+    assert adapter.normalize(force_order_frame("SELL", status="EXPIRED", filled="0"), RECEIVED) == []
     assert adapter.normalize(force_order_frame("SELL", status="PARTIALLY_FILLED"), RECEIVED) == []
 
 

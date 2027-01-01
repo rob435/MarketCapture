@@ -41,8 +41,11 @@ asked. tardis.dev polls every six seconds, which that weight allows for 60
 symbols (`open_interest:6`); more are polled as often as it allows, and the
 lane says so once.
 
-A liquidation row is an order the venue calls `FILLED`, sized by what it
-filled (`z`), as tardis.dev reads the stream; any other status makes no row.
+A liquidation row is an order the venue calls `FILLED`, or `EXPIRED` with a part
+of it filled, sized by what it filled (`z`), as tardis.dev reads the stream; any
+other status makes no row. It states both prices: the order's limit (`p`,
+`bankruptcy_price`) and what it filled at (`ap`, `average_price`), which
+tardis.dev's files state since 2026-12-29, earlier days of them included.
 
 The venue's histories no stream carries ride one hourly REST lane, the walk
 Bybit's lane runs (`market_tape/venues/lanes.py`): `funding` (settled
@@ -807,7 +810,8 @@ class BinanceAdapter:
             symbol = str(order.get("s") or "").upper()
             # The order closes the position, so the position sat the other way.
             position_side = {"SELL": "Buy", "BUY": "Sell"}.get(str(order.get("S") or "").upper(), "")
-            if not symbol or not position_side or order.get("X") != "FILLED":
+            filled = order.get("X") == "FILLED" or (order.get("X") == "EXPIRED" and float(order["z"]) > 0)
+            if not symbol or not position_side or not filled:
                 continue
             output.append(
                 liquidation_row(
@@ -820,6 +824,7 @@ class BinanceAdapter:
                     position_side=position_side,
                     qty=order.get("z"),  # type: ignore[arg-type]  # refused without one
                     bankruptcy_price=order.get("p"),  # type: ignore[arg-type]
+                    average_price=order["ap"],
                 )
             )
         return output

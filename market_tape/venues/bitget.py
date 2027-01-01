@@ -22,7 +22,9 @@ quote coin on every name** (the venue's docs): divide by its price for a size.
   later, as Tardis stamps it. `pseq` 0 on a change says the venue restarted
   its numbers, and nothing then proves the change follows the book held: it is
   a gap, and the re-subscribe brings a snapshot. Tardis applies such a change.
-- **Ticker.** Stamped with the push's `ts`. `fundingRate` is taken only beside
+- **Ticker.** Stamped with the push's `ts`, which each connection puts on for
+  itself: two links' stamps of one ticker were 1 to 3 ms apart in a third of them.
+  `fundingRate` is taken only beside
   a `nextFundingTime`, as Tardis takes it: a delivery contract states neither.
 - **Liquidations.** `side` is the position's (`buy`, a long). Since 2026-06-23
   a push holds only the largest long and the largest short of each symbol in
@@ -280,7 +282,8 @@ class BitgetAdapter(StreamAdapter):
                 qty=trade["v"],
                 side=SIDES[trade["S"]],
             )
-            for trade in message["data"]
+            # The venue lists a message's trades newest first; the tape holds them as they happened.
+            for trade in reversed(message["data"])
         ]
 
     def _tickers(
@@ -377,6 +380,7 @@ SPEC = VenueSpec(
     tardis_exchange="bitget-futures",
     tardis_book_depth=1000,
     tardis_instruments=tardis_instruments,
+    ticker_stamped_by_connection=True,
     #: Three listed names are written in Chinese (`龙虾USDT`, 2026-12-26).
     symbol_pattern=r"[A-Z0-9\u4e00-\u9fff]+(_CM)?",
 )

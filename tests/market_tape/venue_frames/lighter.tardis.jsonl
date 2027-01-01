@@ -5,10 +5,10 @@
 {"type":"book_ticker","symbol":"1","exchange":"lighter","askAmount":0.65082,"askPrice":49001.5,"bidPrice":49001.4,"bidAmount":0.03392,"timestamp":1798286400003000,"localTimestamp":1798286400009000}
 {"type":"book_ticker","symbol":"1","exchange":"lighter","askAmount":0.55082,"askPrice":49001.5,"bidPrice":49001.4,"bidAmount":0.13392,"timestamp":1798286400053000,"localTimestamp":1798286400010000}
 {"type":"book_ticker","symbol":"1","exchange":"lighter","bidPrice":49001.4,"bidAmount":0.13392,"timestamp":1798286400103000,"localTimestamp":1798286400011000}
-{"type":"trade","symbol":"1","exchange":"lighter","id":"43079520626","price":49001.4,"amount":0.03392,"side":"sell","timestamp":1798286400031000,"localTimestamp":1798286400013000}
 {"type":"trade","symbol":"1","exchange":"lighter","id":"43079520621","price":49001.5,"amount":0.1,"side":"buy","timestamp":1798286400027000,"localTimestamp":1798286400013000}
-{"type":"liquidation","symbol":"1","exchange":"lighter","id":"43079520640","price":49000,"amount":0.2,"side":"sell","timestamp":1798286400080000,"localTimestamp":1798286400014000}
+{"type":"trade","symbol":"1","exchange":"lighter","id":"43079520626","price":49001.4,"amount":0.03392,"side":"sell","timestamp":1798286400031000,"localTimestamp":1798286400013000}
 {"type":"liquidation","symbol":"1","exchange":"lighter","id":"43079520641","price":49001.5,"amount":0.05,"side":"buy","timestamp":1798286400080000,"localTimestamp":1798286400014000}
+{"type":"liquidation","symbol":"1","exchange":"lighter","id":"43079520640","price":49000,"amount":0.2,"side":"sell","timestamp":1798286400080000,"localTimestamp":1798286400014000}
 {"type":"derivative_ticker","symbol":"1","exchange":"lighter","lastPrice":48995,"openInterest":100340045.945616,"fundingRate":0.000011999999999999999,"indexPrice":49026.7,"markPrice":49001.9,"timestamp":1798286400004000,"localTimestamp":1798286400015000}
 {"type":"derivative_ticker","symbol":"1","exchange":"lighter","lastPrice":49001.5,"openInterest":100341000.25,"fundingRate":-0.000008,"indexPrice":49026.9,"markPrice":49002.1,"timestamp":1798286400104000,"localTimestamp":1798286400016000}
 {"type":"derivative_ticker","symbol":"1","exchange":"lighter","lastPrice":49001.5,"openInterest":100340045.945616,"fundingRate":0.000011999999999999999,"indexPrice":49026.7,"markPrice":49002.2,"timestamp":1798286400204000,"localTimestamp":1798286400017000}

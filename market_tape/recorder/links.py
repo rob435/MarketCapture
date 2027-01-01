@@ -40,7 +40,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from market_tape.config import Feed
 from market_tape.merge import Merger, Rows, Side, Topics
-from market_tape.registry import CHAIN_CONSECUTIVE, book_chain
+from market_tape.registry import CHAIN_CONSECUTIVE, book_chain, venue_spec
 from market_tape.schema import KIND_BOOK_DELTA, feed_of_row
 from market_tape.venues import VenueAdapter
 
@@ -95,7 +95,12 @@ class Links:
         name, _, arg = feed_of_row(row).partition(":")
         names = adapter.topics(row["symbol"], (Feed(name, arg or None),))
         based = getattr(adapter, "rest_based_topics", None)
-        return Topics(tuple(names), bool(adapter.anchored_topics(names)), callable(based) and bool(based(names)))
+        return Topics(
+            tuple(names),
+            bool(adapter.anchored_topics(names)),
+            callable(based) and bool(based(names)),
+            venue_spec(adapter.name).ticker_stamped_by_connection,
+        )
 
     def _guarded(self, step: Callable[..., list[Row]], *arguments: Any) -> list[Row]:
         try:

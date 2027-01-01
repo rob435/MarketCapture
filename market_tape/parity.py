@@ -27,6 +27,23 @@ each at most `tolerance` of Tardis's rows. A book is compared from the first row
 Tardis's file to the last of either: one of ours that begins later is missing until then. A day opened by Tardis with a file we lack fails, and so
 does a pair where either side has no row to compare. The exit is 0 when every
 file passes, 1 when one does not, 2 when a root or a file cannot be read.
+
+**Without Tardis's files.** Its client (`tardis-dev` on npm, free, no key) reads the
+venue's live streams through the mappers its files are written with.
+`tools/tardis_live.mjs` runs it beside a recorder and keeps what it made, one message a
+line; given that file in place of a root, `parity` lays it out as Tardis would and
+compares the stretch both heard:
+
+```bash
+node tools/tardis_live.mjs NODE_MODULES/tardis-dev bybit BTCUSDT,ETHUSDT 1200 theirs.jsonl
+market-tape tardis ROOT --days 2027-01-08 --allow-partial --out ours
+market-tape parity ours theirs.jsonl --exchange bybit --days 2027-01-08
+```
+
+`between`, which that sets, keeps the rows whose venue stamp lies in it: from
+`CLIENT_MARGIN_SECONDS` after the client's first message to as long before its
+last, and a book is read from the file's start and compared only there. A connection the
+client lost is a stretch it did not hear, and is named.
 """
 
 from __future__ import annotations
@@ -35,18 +52,20 @@ import gzip
 import heapq
 import json
 import statistics
+import tempfile
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from market_tape.tardis import COLUMNS, day_range
 
-__all__ = ["FileParity", "ParityError", "TYPES", "compare", "compare_file"]
+__all__ = ["FileParity", "ParityError", "TYPES", "client_files", "compare", "compare_file"]
 
 #: The types compared when none is named, those the research archive is converted from.
 TYPES = ("trades", "derivative_ticker", "liquidations", "incremental_book_L2", "book_ticker")
@@ -56,6 +75,19 @@ US_PER_HOUR = 3_600_000_000
 DOUBLE_DIGITS = 15
 #: Examples of each kind of difference a report names.
 EXAMPLES = 5
+#: What a client's run is trimmed by at each end: its topics open one after another, and
+#: the two sides' last messages are not the same one.
+CLIENT_MARGIN_SECONDS = 5.0
+#: The day file each of the client's message types is.
+CLIENT_TYPES = {
+    "trade": "trades",
+    "liquidation": "liquidations",
+    "derivative_ticker": "derivative_ticker",
+    "book_ticker": "book_ticker",
+    "book_change": "incremental_book_L2",
+}
+#: A stretch of venue time in µs, its end exclusive.
+Between = tuple[int, int]
 
 
 class ParityError(RuntimeError):
@@ -124,8 +156,8 @@ class FileParity:
             self.passed = True
 
 
-def _rows(path: Path, data_type: str) -> Iterator[list[str]]:
-    """The rows of a day file as cells. An empty file is Tardis's "no data that day"."""
+def _rows(path: Path, data_type: str, between: Between | None = None) -> Iterator[list[str]]:
+    """The rows of a day file as cells, those stamped in `between`. An empty file is Tardis's "no data that day"."""
 
     header = list(COLUMNS[data_type])
     try:
@@ -140,7 +172,8 @@ def _rows(path: Path, data_type: str) -> Iterator[list[str]]:
                 cells = text.rstrip("\r\n").split(",")
                 if len(cells) != width:
                     raise ParityError(f"{path}:{line}: {len(cells)} cells, not {width}")
-                yield cells
+                if between is None or between[0] <= int(cells[2]) < between[1]:
+                    yield cells
     except (OSError, EOFError, UnicodeDecodeError) as exc:
         raise ParityError(f"{path}: {exc}") from exc
 
@@ -149,7 +182,7 @@ def _median(values: Sequence[int]) -> float | None:
     return round(statistics.median(values) / 1_000, 3) if values else None
 
 
-def _trades(result: FileParity, ours: Path, theirs: Path) -> None:
+def _trades(result: FileParity, ours: Path, theirs: Path, between: Between | None) -> None:
     """By id where the row has one; the rest as counted values."""
 
     held: dict[str, tuple[tuple[str, ...], int]] = {}
@@ -157,7 +190,7 @@ def _trades(result: FileParity, ours: Path, theirs: Path) -> None:
     lags: tuple[list[int], list[int]] = ([], [])
     later: list[int] = []
     repeated = 0
-    for cells in _rows(ours, result.type):
+    for cells in _rows(ours, result.type, between):
         stamp, local = int(cells[2]), int(cells[3])
         result.ours += 1
         lags[0].append(local - stamp)
@@ -172,7 +205,7 @@ def _trades(result: FileParity, ours: Path, theirs: Path) -> None:
     # A repeated id is a fault of ours: the converter drops it, a reader of the file does not.
     result.differ += repeated
     seen: set[str] = set()
-    for cells in _rows(theirs, result.type):
+    for cells in _rows(theirs, result.type, between):
         stamp, local = int(cells[2]), int(cells[3])
         value = (cells[2], cells[5], number(cells[6]), number(cells[7]))
         ident = cells[4]
@@ -205,14 +238,14 @@ def _trades(result: FileParity, ours: Path, theirs: Path) -> None:
     result.later_ms = _median(later)
 
 
-def _liquidations(result: FileParity, ours: Path, theirs: Path) -> None:
+def _liquidations(result: FileParity, ours: Path, theirs: Path, between: Between | None) -> None:
     counted: Counter[tuple[str, ...]] = Counter()
     lags: tuple[list[int], list[int]] = ([], [])
-    for cells in _rows(ours, result.type):
+    for cells in _rows(ours, result.type, between):
         result.ours += 1
         lags[0].append(int(cells[3]) - int(cells[2]))
         counted[(cells[2], cells[5], number(cells[6]), number(cells[7]))] += 1
-    for cells in _rows(theirs, result.type):
+    for cells in _rows(theirs, result.type, between):
         result.theirs += 1
         lags[1].append(int(cells[3]) - int(cells[2]))
         value = (cells[2], cells[5], number(cells[6]), number(cells[7]))
@@ -226,13 +259,13 @@ def _liquidations(result: FileParity, ours: Path, theirs: Path) -> None:
     result.lag_ms = (_median(lags[0]), _median(lags[1]))
 
 
-def _by_stamp(path: Path, data_type: str) -> tuple[dict[int, tuple[str, ...]], int, list[int]]:
+def _by_stamp(path: Path, data_type: str, between: Between | None) -> tuple[dict[int, tuple[str, ...]], int, list[int]]:
     """Venue stamp: the values it ended on; the rows read; each row's lag."""
 
     state: dict[int, tuple[str, ...]] = {}
     lags: list[int] = []
     rows = 0
-    for cells in _rows(path, data_type):
+    for cells in _rows(path, data_type, between):
         stamp = int(cells[2])
         rows += 1
         lags.append(int(cells[3]) - stamp)
@@ -240,9 +273,9 @@ def _by_stamp(path: Path, data_type: str) -> tuple[dict[int, tuple[str, ...]], i
     return state, rows, lags
 
 
-def _stamped(result: FileParity, ours: Path, theirs: Path) -> None:
-    mine, result.ours, my_lags = _by_stamp(ours, result.type)
-    their, result.theirs, their_lags = _by_stamp(theirs, result.type)
+def _stamped(result: FileParity, ours: Path, theirs: Path, between: Between | None) -> None:
+    mine, result.ours, my_lags = _by_stamp(ours, result.type, between)
+    their, result.theirs, their_lags = _by_stamp(theirs, result.type, between)
     names = COLUMNS[result.type][4:]
     for stamp, value in their.items():
         held = mine.pop(stamp, None)
@@ -311,12 +344,12 @@ class _BookFile:
         return [(price, self.bids[price]) for price in bids], [(price, self.asks[price]) for price in asks]
 
 
-def _book(result: FileParity, ours: Path, theirs: Path, levels: int, grid_us: int) -> None:
+def _book(result: FileParity, ours: Path, theirs: Path, levels: int, grid_us: int, between: Between | None) -> None:
     mine, their = _BookFile(ours), _BookFile(theirs)
     if mine.first_us is not None and their.first_us is not None:
         # From Tardis's first row until both files end: what only one side reached is missing or extra.
-        instant = their.first_us // grid_us * grid_us + grid_us
-        while not (mine.ended and their.ended):
+        instant = max(their.first_us, between[0] if between else 0) // grid_us * grid_us + grid_us
+        while not (mine.ended and their.ended) and (between is None or instant < between[1]):
             mine.advance(instant)
             their.advance(instant)
             if their.based and not mine.based:
@@ -357,6 +390,7 @@ def compare_file(
     tolerance: float = 0.0,
     levels: int = 25,
     grid_seconds: float = 10.0,
+    between: Between | None = None,
 ) -> FileParity:
     """One symbol-day of one type, compared. A file only Tardis has fails; one only we have is not asked for."""
 
@@ -367,22 +401,86 @@ def compare_file(
         raise ParityError(f"{right}: no such file")
     if not left.is_file():
         # A stream that pushed nothing all day leaves no file of ours and an empty one of Tardis's.
-        result.theirs = result.missing = sum(1 for _ in _rows(right, data_type))
+        result.theirs = result.missing = sum(1 for _ in _rows(right, data_type, between))
         result.passed = not result.theirs
         result.why = "we have no file" if result.theirs else "both empty"
         return result
     if data_type == "trades":
-        _trades(result, left, right)
+        _trades(result, left, right, between)
     elif data_type == "liquidations":
-        _liquidations(result, left, right)
+        _liquidations(result, left, right, between)
     elif data_type == "incremental_book_L2":
-        _book(result, left, right, levels, int(grid_seconds * 1e6))
+        _book(result, left, right, levels, int(grid_seconds * 1e6), between)
     elif data_type in STAMPED:
-        _stamped(result, left, right)
+        _stamped(result, left, right, between)
     else:
         raise ParityError(f"no comparison for type {data_type!r}")
     result.judge(tolerance)
     return result
+
+
+def client_files(messages: Path, root: Path, exchange: str) -> tuple[Between, list[str]]:
+    """Lay out what Tardis's client made (`tools/tardis_live.mjs`) as its day files under `root`.
+    Returns the stretch to compare and what the client says it lost."""
+
+    files: dict[Path, IO[str]] = {}
+    first = last = 0
+    lost: list[str] = []
+    try:
+        with Path(messages).open(encoding="utf-8") as handle:
+            for line in handle:
+                if not line.endswith("\n"):
+                    break  # the run was cut off in the middle of it
+                made = json.loads(line)
+                if made["type"] == "disconnect":
+                    lost.append(f"{_iso(made['localTimestamp'])} {' '.join(made.get('symbols') or ['every symbol'])}")
+                    continue
+                data_type = CLIENT_TYPES[made["type"]]
+                stamp, local = made["timestamp"], made["localTimestamp"]
+                first, last = first or local, local
+                relative = Path(exchange) / data_type / _iso(stamp)[:10] / f"{made['symbol'].upper()}.csv.gz"
+                if relative not in files:
+                    (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                    files[relative] = gzip.open(root / relative, "wt", encoding="utf-8", newline="\n", compresslevel=1)
+                    files[relative].write(",".join(COLUMNS[data_type]) + "\n")
+                files[relative].writelines(
+                    ",".join((exchange, made["symbol"], str(stamp), str(local), *cells)) + "\n"
+                    for cells in _client_cells(data_type, made)
+                )
+    except (OSError, ValueError, KeyError) as exc:
+        raise ParityError(f"{messages}: not what tools/tardis_live.mjs writes: {exc!r}") from exc
+    finally:
+        for file in files.values():
+            file.close()
+    if not first:
+        raise ParityError(f"{messages}: no message in it")
+    margin = int(CLIENT_MARGIN_SECONDS * 1e6)
+    return (first + margin, last - margin), lost
+
+
+def _iso(stamp_us: int) -> str:
+    return datetime.fromtimestamp(stamp_us / 1e6, timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _client_cells(data_type: str, made: dict[str, Any]) -> Iterator[tuple[str, ...]]:
+    """The cells after `local_timestamp` of the rows one message is, in `COLUMNS`' order."""
+
+    def cells(*names: str) -> tuple[str, ...]:
+        return tuple("" if made.get(name) is None else str(made[name]) for name in names)
+
+    if data_type == "incremental_book_L2":
+        snapshot = "true" if made["isSnapshot"] else "false"
+        for side, levels in (("bid", made["bids"]), ("ask", made["asks"])):
+            for level in levels:
+                yield snapshot, side, str(level["price"]), str(level["amount"])
+    elif data_type == "book_ticker":
+        yield cells("askAmount", "askPrice", "bidPrice", "bidAmount")
+    elif data_type == "derivative_ticker":
+        yield cells(
+            "fundingTimestamp", "fundingRate", "predictedFundingRate", "openInterest", "lastPrice", "indexPrice", "markPrice"
+        )
+    else:
+        yield cells("id", "side", "price", "amount")
 
 
 def _task(arguments: tuple[Any, ...]) -> FileParity:
@@ -428,7 +526,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="market_tape parity", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("ours", type=Path, help="the root `market_tape tardis` wrote")
-    parser.add_argument("theirs", type=Path, help="the root Tardis's files were downloaded to")
+    parser.add_argument("theirs", type=Path, help="the root Tardis's files were downloaded to, or a file tools/tardis_live.mjs wrote")
     parser.add_argument("--exchange", required=True, help="Tardis's name for the venue, as the roots' directory has it")
     parser.add_argument("--days", required=True, help="FROM[..TO], days as YYYY-MM-DD, TO exclusive")
     parser.add_argument("--types", nargs="*", default=list(TYPES), help=f"default: {' '.join(TYPES)}")
@@ -441,28 +539,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     start, separator, end = args.days.partition("..")
     failed = total = 0
+    between: Between | None = None
     try:
-        for result in compare(
-            args.ours, args.theirs, args.exchange, day_range(start, end if separator else start), types=args.types,
-            symbols=args.symbols, jobs=args.jobs, tolerance=args.tolerance, levels=args.levels,
-            grid_seconds=args.grid_seconds,
-        ):
-            total += 1
-            failed += not result.passed
-            if args.json:
-                print(json.dumps(asdict(result), separators=(",", ":")), flush=True)
-                continue
-            print(
-                f"{'ok  ' if result.passed else 'FAIL'} {result.day} {result.type} {result.symbol}: "
-                f"matched {result.matched}, missing {result.missing}, extra {result.extra}, differ {result.differ}, "
-                f"lag {result.lag_ms[0]}/{result.lag_ms[1]} ms{', ' + result.why if result.why else ''}",
-                flush=True,
-            )
-            if not result.passed:
-                if result.missing_hours:
-                    print(f"     missing by hour: {dict(sorted(result.missing_hours.items()))}")
-                for text in result.examples:
+        with tempfile.TemporaryDirectory(prefix="parity-") as laid_out:
+            theirs = args.theirs
+            if theirs.is_file():
+                between, lost = client_files(theirs, Path(laid_out), args.exchange)
+                theirs = Path(laid_out)
+                print(f"from {_iso(between[0])} to {_iso(between[1])}, {len(lost)} connections lost by the client")
+                for text in lost[:EXAMPLES]:
                     print(f"     {text}")
+            for result in compare(
+                args.ours, theirs, args.exchange, day_range(start, end if separator else start), types=args.types,
+                symbols=args.symbols, jobs=args.jobs, tolerance=args.tolerance, levels=args.levels,
+                grid_seconds=args.grid_seconds, between=between,
+            ):
+                total += 1
+                failed += not result.passed
+                if args.json:
+                    print(json.dumps(asdict(result), separators=(",", ":")), flush=True)
+                    continue
+                print(
+                    f"{'ok  ' if result.passed else 'FAIL'} {result.day} {result.type} {result.symbol}: "
+                    f"matched {result.matched}, missing {result.missing}, extra {result.extra}, differ {result.differ}, "
+                    f"lag {result.lag_ms[0]}/{result.lag_ms[1]} ms{', ' + result.why if result.why else ''}",
+                    flush=True,
+                )
+                if not result.passed:
+                    if result.missing_hours:
+                        print(f"     missing by hour: {dict(sorted(result.missing_hours.items()))}")
+                    for text in result.examples:
+                        print(f"     {text}")
     except (ParityError, ValueError) as exc:
         parser.exit(2, f"market_tape parity: {exc}\n")
     print(f"{total - failed} of {total} files pass")

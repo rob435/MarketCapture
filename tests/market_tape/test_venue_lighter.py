@@ -244,7 +244,9 @@ def ids(made: list[dict[str, Any]]) -> list[str]:
 
 
 def test_a_print_is_the_takers_and_stamped_by_its_block() -> None:
-    bought, sold = rows(ready(), trades("update", [print_(9002), print_(9001, maker_ask=False)]))
+    """And stands in the order it traded, where the venue lists the newest first."""
+
+    sold, bought = rows(ready(), trades("update", [print_(9002), print_(9001, maker_ask=False)]))
     assert (bought["side"], bought["trade_id"], sold["side"], sold["trade_id"]) == ("Buy", "9002", "Sell", "9001")
     assert float(bought["price"]) == 47801.0 and float(bought["qty"]) == 0.1
     assert bought["exchange_ts_ns"] == NOW_MS * 1_000_000 and bought["exchange_system_ts_ns"] == 0
@@ -266,7 +268,7 @@ def test_a_resubscribes_list_brings_only_the_prints_that_were_missed() -> None:
     assert rows(adapter, trades("subscribed", [print_(3), print_(2), print_(1)])) == [], "from before the tape"
     assert ids(rows(adapter, trades("update", [print_(4)]))) == ["4"]
     # The link drops: 5 and 6 trade, and the next subscribe lists them.
-    assert ids(rows(adapter, trades("subscribed", [print_(n) for n in (6, 5, 4, 3, 2, 1)]))) == ["6", "5"]
+    assert ids(rows(adapter, trades("subscribed", [print_(n) for n in (6, 5, 4, 3, 2, 1)]))) == ["5", "6"]
     assert ids(rows(adapter, trades("update", [print_(7), print_(6)]))) == ["7"]
     # What has been forgotten is older than what is remembered.
     first, last = 8, 8 + 2 * SEEN_PRINTS
@@ -292,7 +294,7 @@ def test_a_print_that_cannot_be_read_refuses_its_frame(broken: dict[str, Any]) -
     with pytest.raises((TypeError, ValueError)):
         rows(adapter, trades("update", [print_(2), {**print_(1), **broken}]))
     # Nothing of the refused frame is remembered as seen.
-    assert ids(rows(adapter, trades("update", [print_(2), print_(1)]))) == ["2", "1"]
+    assert ids(rows(adapter, trades("update", [print_(2), print_(1)]))) == ["1", "2"]
 
 
 # ----------------------------------------------------------------- the stats
