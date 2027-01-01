@@ -18,6 +18,16 @@ stamps it dedupes on live on the adapter (`BybitAdapter.lane_state`), so a
 lane restarted on a universe change writes nothing twice. Binance's other
 lane feeds (`top_account_ratio`, `top_position_ratio`, `taker_volume`) have
 no Bybit history and are refused.
+
+What a subscribe brings, measured live on 2027-01-01:
+
+- A book some changes older than what the connection had been sent (a tenth of a
+  second, eight changes), and then those changes again. Its ids still chain, and
+  a tape that holds both holds a whole book at every row.
+- A ticker with the funding rate as it is. An open connection is not sent every change of
+  that rate: one had stood at -0.00000324 for eleven minutes when a new one was told
+  -0.00000387. The hourly re-subscribe is when the tape's rate is right again, where a
+  connection that is never renewed, Tardis's client among them, goes on with the old one.
 """
 
 from __future__ import annotations
