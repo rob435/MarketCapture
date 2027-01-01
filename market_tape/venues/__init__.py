@@ -32,6 +32,8 @@ a test's fake) without them records as before:
 - `topics_per_message`: how many topics one message names, when that is not
   ten: a connection is asked for its topics that many at a time, and the
   hourly re-anchor drops and re-takes at most that many together.
+- `asked`: the adapter's `Asked` (`market_tape/venues/asked.py`), by which
+  `market-tape preflight` knows a feed that stays silent was granted.
 - `overdue_topics(seconds)`: each topic the venue has refused, or left
   unanswered that long, with when it was asked for (wall clock, ns) and whether
   it is time to ask again (`market_tape/venues/asked.py`): the coverage record

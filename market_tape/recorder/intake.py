@@ -168,6 +168,8 @@ class ReaderProcess:
         #: they must grow before the next event is whole.
         self.held = bytearray()
         self.need = 0
+        #: Reads of the events pipe that brought something.
+        self.chunks = 0
         self.thread = threading.Thread(target=self._run, name="tape-intake", daemon=True)
 
     @property
@@ -193,6 +195,12 @@ class ReaderProcess:
 
     def alive(self) -> bool:
         return self.thread.is_alive()
+
+    def running(self) -> bool:
+        """Whether the reader's process is there."""
+
+        process = self.process
+        return process is not None and process.poll() is None
 
     def _launch(self) -> None:
         commands_read, commands_write = os.pipe()
@@ -304,6 +312,7 @@ class ReaderProcess:
             if not chunk:
                 return self._reader_exited()
             got = True
+            self.chunks += 1
             self._take(chunk)
             if len(chunk) < INTAKE_READ_BYTES:
                 break

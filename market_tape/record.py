@@ -73,8 +73,9 @@ thread), `shard.py` (one connection's lifetime, re-anchoring, resyncs),
 tier and feed), `budget.py` (shed and restore), `live.py` (the ticker
 stream's view of every symbol), `books.py` (which topic a book row's gap is
 accounted to), `journal.py` (the recorder's end of the raw journal), `repair.py`
-(rebuilding the hours that lost frames), and `core.py` (`Recorder`: universes,
-writing, book resync, retention, maintenance, status). This module is the
+(rebuilding the hours that lost frames), `notify.py` (what systemd is told),
+and `core.py` (`Recorder`: universes, writing, book resync, retention,
+maintenance, status). This module is the
 entry point (`python -m market_tape record`) and keeps every name the
 recorder has ever exported importable from here.
 """

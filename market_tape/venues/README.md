@@ -14,7 +14,7 @@ One module, one registry line, one file of frames. Nothing outside the module ma
    - [`common.py`](common.py) holds what a venue of public streams alone needs; [`lanes.py`](lanes.py) the hourly walk for what only REST serves.
 4. **What only this venue does** goes in `tests/market_tape/test_venue_<venue>.py`: gaps, replays, odd units, refusals, and the recorder run whole against a scripted server ([`test_venue_lighter.py`](../../tests/market_tape/test_venue_lighter.py)).
 5. **A config** in `market_tape/examples/`, and a row in the venue tables of [`README.md`](../../README.md) and [`market_tape/README.md`](../README.md). `market-tape check --config FILE` reads it without a network.
-6. **Against the venue,** from a host it serves: record an hour, then `market-tape verify`, `coverage` and `quality`, and `market_tape.parity` against Tardis's file of the same day. Replace the frames taken from documentation by recorded ones.
+6. **Against the venue,** from a host it serves: `market-tape preflight --config FILE`, which knows every venue by its adapter alone (`asked` among its hooks), then record an hour, then `market-tape verify`, `coverage` and `quality`, and `market_tape.parity` against Tardis's file of the same day. Replace the frames taken from documentation by recorded ones.
 
 ## The frames: `venue_frames/<venue>.jsonl`
 

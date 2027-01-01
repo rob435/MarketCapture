@@ -3,12 +3,14 @@
 `remote:path` is `$FAKE_REMOTE_DIR/path`. Every call is appended to
 `$FAKE_RCLONE_LOG`. Verbs: `copyto SRC DST` (either end the remote), `lsjson DIR [--hash]
 [--hash-type T] [--include /NAME ...] [--files-only] [--recursive]`, `cat
-[--offset N] [--count N] PATH`, `about`. `--include` keeps the names its
+[--offset N] [--count N] PATH`, `deletefile PATH`, `about`. `--include` keeps the names its
 anchored patterns match and `--hash-type` names the one hash to compute, as
 rclone's own do; with `$FAKE_RCLONE_HASH_LOG` set, every file a listing
 hashes is appended to it, which is what the box reads for a listing.
 A missing directory or file exits 3, as rclone does. `FAKE_RCLONE_CORRUPT=1`
 stores garbage for every `copyto`, `=index` for index sidecars only;
+`FAKE_RCLONE_NO_HASH=1` is a remote that computes none, and
+`FAKE_RCLONE_REFUSE=<verb>` one that refuses that verb as an SFTP box does a key;
 `FAKE_RCLONE_CAT_SLEEP` delays every `cat` by that many seconds. A
 `--bwlimit=`, `--buffer-size=` or `--sftp-…` flag is logged and otherwise
 ignored.
@@ -57,6 +59,12 @@ def main(argv: list[str]) -> int:
         del args[at : at + 2]
     args = [arg for arg in args if not arg.startswith(("--bwlimit=", "--buffer-size=", "--sftp-"))]
     command = args[0]
+    if command == os.environ.get("FAKE_RCLONE_REFUSE"):
+        print("NOTICE: retrying\nFailed to sftp: ssh: handshake failed: unable to authenticate", file=sys.stderr)
+        return 1
+    if command == "deletefile":
+        os.remove(_local(args[1]))
+        return 0
     if command == "copyto":
         source, target = (_local(path) if ":" in path else path for path in args[1:3])
         os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -87,7 +95,7 @@ def main(argv: list[str]) -> int:
             if includes and not any(fnmatch.fnmatchcase(f"/{name}", pattern) for pattern in includes):
                 continue
             row: dict[str, object] = {"Path": os.path.relpath(path, directory), "Name": name, "Size": os.path.getsize(path)}
-            if hashed and (not hash_types or "md5" in hash_types):
+            if hashed and (not hash_types or "md5" in hash_types) and not os.environ.get("FAKE_RCLONE_NO_HASH"):
                 with open(path, "rb") as handle:
                     row["Hashes"] = {"md5": hashlib.md5(handle.read()).hexdigest()}
                 if os.environ.get("FAKE_RCLONE_HASH_LOG"):

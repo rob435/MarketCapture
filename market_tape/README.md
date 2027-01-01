@@ -4,11 +4,12 @@ Records one venue's public market data per process, compresses it, ships hourly 
 
 ## 1. Commands
 
-`python -m market_tape --help` (verbs, `SOURCE` forms) and `<verb> --help`. Deployed invocations, capture host: `deploy/systemd/market-capture-bybit.service` and `market-capture-binance.service` (`record`, one venue each), `market-tape-pack.service` (`pack` of both tapes, hourly at :10, `--keep-hours 6`), `market-tape-metrics.service` (`metrics`, every minute: each `status.json` to the host record and the metrics sink). A host that reads tape but records none runs `fetch` for the hours it wants.
+`python -m market_tape --help` (verbs, `SOURCE` forms) and `<verb> --help`. Deployed invocations, capture host, put there by `deploy/install.sh`: `deploy/systemd/market-capture-bybit.service`, `market-capture-binance.service` and `market-capture@<tape>.service` (`record`, one venue each), `market-tape-pack.service` (`pack` of the host's tapes, hourly at :10, `--keep-hours 6`), `market-tape-metrics.service` (`metrics`, every minute: each `status.json` to the host record and the metrics sink). A host that reads tape but records none runs `fetch` for the hours it wants.
 
 | Verb | Contract |
 | :--- | :--- |
-| `record` | `market_tape/record.py` (processes, threads, module map); `market_tape/recorder/queue.py` (queue), `budget.py` (budget), `core.py` (lock, `_meta` and retention threads) |
+| `preflight` | `market_tape/preflight.py` (every check and what fails it: tools, disk, clock, the venue's tables and universes, each feed of two symbols a tier, the remote; `--running` proves a recorder that runs; exit 1 on a failure) |
+| `record` | `market_tape/record.py` (processes, threads, module map); `market_tape/recorder/queue.py` (queue), `budget.py` (budget), `core.py` (lock, `_meta` and retention threads), `notify.py` (what systemd is told, and when its watchdog is not) |
 | `raw` | `market_tape/raw.py` (the journal's files, blocks, records; what a crash or a full disk costs); prints an hour's frames as the venue sent them |
 | `renormalize` | `market_tape/renormalize.py` (rebuilding an hour, what it refuses); the recorder's own use of it: `market_tape/recorder/repair.py` |
 | `coverage` | `market_tape/coverage.py` (cell statuses, reason codes); the recorder's account of each hour |
@@ -24,7 +25,7 @@ Records one venue's public market data per process, compresses it, ships hourly 
 
 ## 2. Capture config
 
-`market_tape/config.py` docstring: tiers, feeds, universe kinds, budget and shed. Deployed: `deploy/capture/bybit-linear.toml`, `deploy/capture/binance-usdm.toml`, each commented with its reasons and measured volume; starting points: `market_tape/examples/`. `[raw]` (`config.py::RawSettings`) is the raw journal: on by default, inside `max_disk_gb`, the first thing pruned; `ship = true` uploads it as `<hour>.raw.tar`. `[connection] redundancy = 2` puts every topic on two connections, and doubles the inbound bytes and the journal. `market_tape check` validates a config offline and refuses a feed the venue cannot record or more topics a connection than it allows.
+`market_tape/config.py` docstring: tiers, feeds, universe kinds, budget and shed. Deployed: `deploy/capture/bybit-linear.toml`, `deploy/capture/binance-usdm.toml`, each commented with its reasons and measured volume; starting points: `market_tape/examples/`. `[raw]` (`config.py::RawSettings`) is the raw journal: on by default, inside `max_disk_gb`, the first thing pruned; `ship = true` uploads it as `<hour>.raw.tar`. `[connection] redundancy = 2` puts every topic on two connections, and doubles the inbound bytes and the journal. `market_tape check` validates a config offline and refuses a feed the venue cannot record or more topics a connection than it allows; `preflight` asks the venue and the host.
 
 ## 3. Venues
 

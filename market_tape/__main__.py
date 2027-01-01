@@ -3,6 +3,7 @@
 ```text
 record      --config PATH [--root PATH]          run a recorder until SIGTERM
 check       --config PATH                        validate a config and print the static tiers
+preflight   --config PATH [--root PATH] [--remote R:P]   whether a capture of it can run on this host (see `preflight --help`)
 pack        (see `pack --help`)                  pack finished hours and upload them
 fetch       (see `fetch --help`)                 range-read a plan's symbol-hours from the storage box
 hours       SOURCE                               list the hours a source holds
@@ -56,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     check = commands.add_parser("check", help="validate a capture config without touching the network")
     check.add_argument("--config", type=Path, required=True)
 
+    commands.add_parser("preflight", help="whether a capture can run on this host, or one that runs is writing", add_help=False)
     commands.add_parser("pack", help="pack finished hours and upload them", add_help=False)
     commands.add_parser("fetch", help="range-read a plan's symbol-hours from the storage box", add_help=False)
     commands.add_parser("verify", help="audit the files of hours against their receipts", add_help=False)
@@ -141,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if argv is None:
         argv = sys.argv[1:]
-    if argv and argv[0] in ("pack", "fetch", "metrics", "parity", "raw", "renormalize", "tardis", "tardis-meta", "verify"):
+    if argv and argv[0] in ("preflight", "pack", "fetch", "metrics", "parity", "raw", "renormalize", "tardis", "tardis-meta", "verify"):
         return int(importlib.import_module(f"market_tape.{argv[0].replace('-', '_')}").main(argv[1:]))
     args = parser.parse_args(argv)
 
