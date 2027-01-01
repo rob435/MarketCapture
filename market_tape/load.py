@@ -283,9 +283,9 @@ class FileMember:
 class _WholeLines(io.RawIOBase):
     """A file up to the last line end it has as it is opened: what a writer adds after is not read."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, file: io.FileIO) -> None:
         super().__init__()
-        self._file = path.open("rb", buffering=0)
+        self._file = file
         self._end = self._last_line_end()
         self._file.seek(0)
 
@@ -330,7 +330,9 @@ class RawSegmentMember(FileMember):
         for state in (".partial", "", ".zst"):
             path = self.file_path.with_name(f"{stem}{SEGMENT_SUFFIX}{state}")
             with contextlib.suppress(FileNotFoundError):
-                return path.open("rb") if state == ".zst" else io.BufferedReader(_WholeLines(path), 1 << 20)
+                if state == ".zst":
+                    return path.open("rb")
+                return io.BufferedReader(_WholeLines(path.open("rb", buffering=0)), 1 << 20)
         raise FileNotFoundError(str(self.file_path))
 
     def open(self) -> Generator[bytes, None, None]:

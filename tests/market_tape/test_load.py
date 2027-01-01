@@ -234,6 +234,7 @@ def test_a_finished_hour_is_listed_once_and_the_current_hour_every_time(
     assert len(fresh.hour_members("2026-09-01T07")) == 3, "the hour being written is listed afresh"
 
 
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 def test_segments_not_compressed_yet_are_read_as_they_stand(tmp_path: Path) -> None:
     """A stopped recorder leaves its last hour raw until the next start, and a running one
     compresses an hour for minutes after it: neither may read as an hour without rows."""
